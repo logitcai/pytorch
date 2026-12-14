@@ -985,9 +985,9 @@ class MPSBasicTests(TestCase):
 
         # 1. Unit tests for MetalScheduling.can_fuse
         @contextlib.contextmanager
-        def make_sched(fn, *args, use_external=False):
+        def make_sched(fn, *args, use_external=False, cpp_wrapper=False):
             gm = make_fx(fn, decomposition_table=select_decomp_table())(*args)
-            graph = GraphLowering(gm)
+            graph = GraphLowering(gm, cpp_wrapper=cpp_wrapper)
             ctx = (
                 self._lower_add_to_external_template(allow_fusion=True)
                 if use_external
@@ -1001,7 +1001,7 @@ class MPSBasicTests(TestCase):
         a_can = torch.randn(17, 32, device="mps", dtype=torch.float32)
         b_can = torch.randn(32, 65, device="mps", dtype=torch.float32)
 
-        # 1a. MetalTemplateBuffer + pointwise is allowed
+        # 1a. MetalTemplateBuffer + pointwise is allowed (and blocked under cpp_wrapper)
         with make_sched(lambda a, b: torch.mm(a, b).relu(), a_can, b_can) as (
             _,
             sched_relu,
@@ -1011,6 +1011,14 @@ class MPSBasicTests(TestCase):
             self.assertTrue(sched_relu.nodes[0].is_template())
             self.assertEqual(len(list(sched_relu.nodes[0].get_nodes())), 2)
 
+        with make_sched(
+            lambda a, b: torch.mm(a, b).relu(), a_can, b_can, cpp_wrapper=True
+        ) as (graph_cpp, sched_cpp, mps_cpp):
+            self.assertEqual(len(sched_cpp.nodes), 2)
+            self.assertFalse(mps_cpp.can_fuse(sched_cpp.nodes[0], sched_cpp.nodes[1]))
+            graph_cpp.cpp_wrapper = False
+            self.assertTrue(mps_cpp.can_fuse(sched_cpp.nodes[0], sched_cpp.nodes[1]))
+
         # 1b. MetalTemplateBuffer + reduction is rejected
         with make_sched(lambda a, b: torch.mm(a, b).sum(dim=-1), a_can, b_can) as (
             _,
@@ -1019,10 +1027,6 @@ class MPSBasicTests(TestCase):
         ):
             self.assertEqual(len(sched_red.nodes), 2)
             self.assertFalse(mps_red.can_fuse(sched_red.nodes[0], sched_red.nodes[1]))
-            with inductor_config.patch(cpp_wrapper=True):
-                self.assertFalse(
-                    mps_red.can_fuse(sched_red.nodes[0], sched_red.nodes[1])
-                )
 
         # 1c. MetalTemplateBuffer + transposed / non-matching read is rejected
         with make_sched(
@@ -1057,6 +1061,37 @@ class MPSBasicTests(TestCase):
                 mps_roll.can_fuse(sched_roll.nodes[0], sched_roll.nodes[1])
             )
 
+        # Indirect indexing in epilogue is rejected (avoids error_buf in MetalTemplateKernel)
+        tbl_ind = torch.randn(10, 65, device="mps", dtype=torch.float32)
+        idx_ind = torch.randint(0, 10, (17,), device="mps")
+        with make_sched(
+            lambda a, b, tbl, idx: torch.mm(a, b) + tbl[idx],
+            a_can,
+            b_can,
+            tbl_ind,
+            idx_ind,
+        ) as (_, sched_ind, mps_ind):
+            self.assertEqual(len(sched_ind.nodes), 2)
+            self.assertFalse(mps_ind.can_fuse(sched_ind.nodes[0], sched_ind.nodes[1]))
+        with self._lower_mm_to_metal_template():
+            act_ind, (code_ind,) = run_and_get_code(
+                torch.compile(
+                    lambda a, b, tbl, idx: torch.mm(a, b).relu() + tbl[idx],
+                    dynamic=True,
+                ),
+                a_can,
+                b_can,
+                tbl_ind,
+                idx_ind,
+            )
+        self.assertEqual(
+            act_ind,
+            torch.mm(a_can, b_can).relu() + tbl_ind[idx_ind],
+            rtol=1e-4,
+            atol=1e-4,
+        )
+        self.assertEqual(code_ind.count("async_compile.metal("), 2)
+
         # 1d. >30 buffer args is rejected, <=30 is allowed
         def make_many_fn(num_extra):
             def fn(a, b, *extras):
@@ -1082,6 +1117,63 @@ class MPSBasicTests(TestCase):
             make_many_fn(len(extras_ok)), a_can, b_can, *extras_ok
         ) as (_, sched_ok, _):
             self.assertEqual(len(sched_ok.nodes), 1)
+
+        # 1d-dyn. Dynamic-shape sizevars subtract from Metal's 31-arg ceiling
+        from torch._subclasses.fake_tensor import FakeTensorMode
+        from torch.fx.experimental.symbolic_shapes import ShapeEnv
+
+        @contextlib.contextmanager
+        def make_symbolic_sched(num_extra):
+            shape_env = ShapeEnv()
+            with FakeTensorMode(shape_env=shape_env) as fake_mode:
+                a_sym = fake_mode.from_tensor(torch.empty(17, 32, device="mps"))
+                b_sym = fake_mode.from_tensor(torch.empty(32, 65, device="mps"))
+                ext_sym = [
+                    fake_mode.from_tensor(torch.empty(17, 65, device="mps"))
+                    for _ in range(num_extra)
+                ]
+                gm = make_fx(
+                    make_many_fn(num_extra),
+                    tracing_mode="symbolic",
+                    decomposition_table=select_decomp_table(),
+                )(a_sym, b_sym, *ext_sym)
+                ph_vals = [n.meta["val"] for n in gm.graph.nodes if n.op == "placeholder"]
+                graph = GraphLowering(gm, shape_env=shape_env)
+                with (
+                    self._lower_mm_to_metal_template(),
+                    V.set_graph_handler(graph),
+                    V.set_debug_handler(DebugContext()),
+                ):
+                    graph.run(*ph_vals)
+                    sched = Scheduler(graph.operations)
+                    yield sched, MetalScheduling(sched)
+
+        # 24 extras + a + b + out (27 buffers) + 3 dynamic sizevars = 30 <= 30
+        with make_symbolic_sched(24) as (sched_sym_ok, _):
+            self.assertEqual(len(sched_sym_ok.nodes), 1)
+
+        # 25 extras + a + b + out (28 buffers) + 3 dynamic sizevars = 31 > 30
+        with make_symbolic_sched(25) as (sched_sym_over, mps_sym_over):
+            self.assertEqual(len(sched_sym_over.nodes), 2)
+            self.assertFalse(
+                mps_sym_over.can_fuse(sched_sym_over.nodes[0], sched_sym_over.nodes[1])
+            )
+
+        with self._lower_mm_to_metal_template():
+            extras_dyn = extras_over[:25]
+            act_dyn_cap, (code_dyn_cap,) = run_and_get_code(
+                torch.compile(make_many_fn(25), dynamic=True),
+                a_can,
+                b_can,
+                *extras_dyn,
+            )
+        self.assertEqual(
+            act_dyn_cap,
+            make_many_fn(25)(a_can, b_can, *extras_dyn),
+            rtol=1e-4,
+            atol=1e-4,
+        )
+        self.assertGreater(code_dyn_cap.count("async_compile.metal("), 1)
 
         # 1e. External template remains rejected by can_fuse
         ext_a = torch.randn(17, 65, device="mps", dtype=torch.float32)

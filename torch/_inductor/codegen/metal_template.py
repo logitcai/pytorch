@@ -14,6 +14,7 @@ import torch
 from torch._utils_internal import get_file_path
 from torch.utils._cpp_embed_headers import _embed_headers
 from torch.utils._ordered_set import OrderedSet
+from torch.utils._sympy.symbol import symbol_is_type, SymT
 
 from .. import ir
 from ..codecache import code_hash
@@ -135,6 +136,59 @@ def _epilogue_index_vars_for_node(
     return None
 
 
+def _collect_expr_sizevar_symbols(
+    expr: Any, sizevar_syms: OrderedSet[sympy.Symbol]
+) -> None:
+    if not isinstance(expr, sympy.Expr):
+        return
+    simplified = V.graph.sizevars.simplify(expr)
+    for sym in simplified.free_symbols:
+        if symbol_is_type(
+            sym,
+            (
+                SymT.UNBACKED_INT,
+                SymT.SIZE,
+                SymT.PRECOMPUTED_SIZE,
+                SymT.UNBACKED_FLOAT,
+            ),
+        ):
+            sizevar_syms.add(sym)
+
+
+def _count_template_sizevars(
+    template_buf: MetalTemplateBuffer, node1: Any, node2: Any
+) -> int:
+    from ..dependencies import MemoryDep
+
+    sizevar_syms: OrderedSet[sympy.Symbol] = OrderedSet()
+    nodes_to_inspect: list[Any] = [template_buf, *template_buf.inputs]
+    for node in (*node1.get_nodes(), *node2.get_nodes()):
+        if node.is_template():
+            continue
+        if node.node is not None:
+            nodes_to_inspect.append(node.node)
+        body = getattr(node, "_body", None)
+        if body is not None:
+            for expr in body.indexing_exprs.values():
+                _collect_expr_sizevar_symbols(expr, sizevar_syms)
+            for expr in body.var_ranges.values():
+                _collect_expr_sizevar_symbols(expr, sizevar_syms)
+        for dep in node.read_writes.reads | node.read_writes.writes:
+            if isinstance(dep, MemoryDep):
+                _collect_expr_sizevar_symbols(dep.index, sizevar_syms)
+                for sz in dep.size:
+                    _collect_expr_sizevar_symbols(sz, sizevar_syms)
+
+    for ir_node in nodes_to_inspect:
+        for sz in ir_node.get_size():
+            _collect_expr_sizevar_symbols(sz, sizevar_syms)
+        layout = ir_node.get_layout()
+        for st in getattr(layout, "stride", ()):
+            _collect_expr_sizevar_symbols(st, sizevar_syms)
+        _collect_expr_sizevar_symbols(getattr(layout, "offset", None), sizevar_syms)
+    return len(sizevar_syms)
+
+
 def can_fuse_metal_template_epilogue(
     node1: Any, node2: Any
 ) -> tuple[bool, str | None]:
@@ -154,8 +208,11 @@ def can_fuse_metal_template_epilogue(
             "Metal template fusion only supports functional pointwise epilogues",
         )
 
-    cap = MetalKernel.max_buffer_args - 1
-    if node1.scheduler.fusion_prevent_too_many_reads_and_writes(node1, node2, cap):
+    num_sizevars = _count_template_sizevars(template_buf, node1, node2)
+    cap = MetalKernel.max_buffer_args - 1 - num_sizevars
+    if cap <= 0 or node1.scheduler.fusion_prevent_too_many_reads_and_writes(
+        node1, node2, cap
+    ):
         return False, "exceeds Metal max buffer args"
 
     template_size = template_buf.get_size()
@@ -210,12 +267,15 @@ def can_fuse_metal_template_epilogue(
         body = n._body
         if (
             body.has_op("device_assert_async")
+            or body.has_op("check_bounds")
+            or bool(body.indirect_vars)
+            or any(k.startswith("set_indirect") for k in body.submodules)
             or body.memory_usage[MemoryUsageType.CHECK_BOUNDS]
             or body.memory_usage[MemoryUsageType.STORE_REDUCTION]
         ):
             return (
                 False,
-                "unsupported op or reduction store in Metal template epilogue",
+                "unsupported op, indirect indexing, or reduction store in Metal template epilogue",
             )
 
         index_vars = _epilogue_index_vars_for_node(n, m_dim, n_dim, idx_m, idx_n)
@@ -586,6 +646,14 @@ class MetalTemplateKernel(MetalKernel):
                     epilogue_code.writeline("long idx_m = global_row;")
                     epilogue_code.writeline("long idx_n = global_col;")
                     for ep_node in ep_list:
+                        if bool(ep_node._body.indirect_vars) or any(
+                            k.startswith("set_indirect")
+                            for k in ep_node._body.submodules
+                        ):
+                            raise RuntimeError(
+                                f"Indirect indexing in {ep_node.get_name()} is not "
+                                "supported in MetalTemplateKernel epilogue"
+                            )
                         index_vars = _epilogue_index_vars_for_node(
                             ep_node, m_dim, n_dim, idx_m, idx_n
                         )
