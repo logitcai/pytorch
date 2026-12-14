@@ -735,6 +735,196 @@ class MPSBasicTests(TestCase):
         self.assertIsInstance(t_cg, float)
         self.assertTrue(math.isfinite(t_cg) and t_cg > 0.0)
 
+    def test_metal_mm_template_standalone(self):
+        from torch._inductor.codegen.metal_template import (
+            MetalMMTemplate,
+            MetalTemplateBuffer,
+            MetalTemplateCaller,
+            MetalTemplateKernel,
+        )
+        from torch._inductor.graph import GraphLowering
+        from torch.fx.experimental.proxy_tensor import make_fx
+
+        gm = make_fx(lambda: torch.zeros(2, 3, device="mps"))()
+        graph = GraphLowering(gm)
+
+        def make_buf(name, tensor):
+            layout = ir.FixedLayout(
+                tensor.device,
+                tensor.dtype,
+                list(tensor.shape),
+                list(tensor.stride()),
+                tensor.storage_offset(),
+            )
+            return ir.Buffer(name=name, layout=layout)
+
+        def tol_for(dtype):
+            if dtype == torch.float32:
+                return dict(rtol=1e-4, atol=1e-4)
+            if dtype == torch.float16:
+                return dict(rtol=5e-3, atol=5e-3)
+            return dict(rtol=2e-2, atol=2e-2)
+
+        with V.set_graph_handler(graph):
+            torch.manual_seed(0)
+
+            # 1. mm across dtypes, aligned and non-aligned shapes, row-major and transposed
+            cases = [
+                (torch.float32, 64, 128, 64, False, False),
+                (torch.float16, 64, 128, 64, False, False),
+                (torch.bfloat16, 64, 128, 64, False, False),
+                (torch.float32, 17, 131, 67, False, False),
+                (torch.float16, 17, 131, 67, True, False),
+                (torch.bfloat16, 17, 131, 67, False, True),
+                (torch.float32, 1, 65, 3, True, True),
+            ]
+            for dtype, m, n, k, trans_a, trans_b in cases:
+                if trans_a:
+                    a = torch.randn(k, m, device="mps", dtype=dtype).t()
+                else:
+                    a = torch.randn(m, k, device="mps", dtype=dtype)
+                if trans_b:
+                    b = torch.randn(n, k, device="mps", dtype=dtype).t()
+                else:
+                    b = torch.randn(k, n, device="mps", dtype=dtype)
+
+                a_buf = make_buf("mat_a", a)
+                b_buf = make_buf("mat_b", b)
+                out_layout = ir.FixedLayout(torch.device("mps"), dtype, [m, n], [n, 1])
+                choices = []
+                MetalMMTemplate.add_choices(
+                    choices, out_layout, [a_buf, b_buf], has_bias=False
+                )
+                self.assertEqual(len(choices), 3)
+                expected = torch.mm(a, b)
+                tol = tol_for(dtype)
+                for choice in choices:
+                    self.assertIsInstance(choice, MetalTemplateCaller)
+                    out = torch.empty(m, n, device="mps", dtype=dtype)
+                    choice.to_callable()(a, b, out=out)
+                    torch.mps.synchronize()
+                    self.assertEqual(out, expected, **tol)
+
+                # Benchmark at least one choice per case
+                bench_out = torch.empty(m, n, device="mps", dtype=dtype)
+                t = choices[0].benchmark(a, b, out=bench_out)
+                self.assertIsInstance(t, float)
+                self.assertTrue(math.isfinite(t) and t > 0.0)
+
+            # 2. addmm with 1D row-broadcast bias and 2D bias, alpha=0.5, beta=1.5
+            for bias_shape in [(67,), (17, 67)]:
+                m, n, k = 17, 67, 131
+                a = torch.randn(m, k, device="mps", dtype=torch.float32)
+                b = torch.randn(k, n, device="mps", dtype=torch.float32)
+                bias = torch.randn(*bias_shape, device="mps", dtype=torch.float32)
+                bias_buf = make_buf("bias", bias)
+                a_buf = make_buf("mat_a", a)
+                b_buf = make_buf("mat_b", b)
+                out_layout = ir.FixedLayout(
+                    torch.device("mps"), torch.float32, [m, n], [n, 1]
+                )
+                choices = []
+                MetalMMTemplate.add_choices(
+                    choices,
+                    out_layout,
+                    [bias_buf, a_buf, b_buf],
+                    alpha=0.5,
+                    beta=1.5,
+                    has_bias=True,
+                )
+                self.assertEqual(len(choices), 3)
+                expected = torch.addmm(bias, a, b, alpha=0.5, beta=1.5)
+                for choice in choices:
+                    out = torch.empty(m, n, device="mps", dtype=torch.float32)
+                    choice.to_callable()(bias, a, b, out=out)
+                    torch.mps.synchronize()
+                    self.assertEqual(out, expected, rtol=1e-4, atol=1e-4)
+
+                bench_out = torch.empty(m, n, device="mps", dtype=torch.float32)
+                t = choices[-1].benchmark(bias, a, b, out=bench_out)
+                self.assertIsInstance(t, float)
+                self.assertTrue(math.isfinite(t) and t > 0.0)
+
+            # 3. K == 0 skipped and invalid config returns inf
+            a_empty = make_buf(
+                "a_empty", torch.empty(8, 0, device="mps", dtype=torch.float32)
+            )
+            b_empty = make_buf(
+                "b_empty", torch.empty(0, 8, device="mps", dtype=torch.float32)
+            )
+            empty_layout = ir.FixedLayout(
+                torch.device("mps"), torch.float32, [8, 8], [8, 1]
+            )
+            empty_choices = []
+            MetalMMTemplate.add_choices(empty_choices, empty_layout, [a_empty, b_empty])
+            self.assertEqual(len(empty_choices), 0)
+
+            # 4. output_node() and MetalTemplateKernel.codegen_template_body
+            a = torch.randn(32, 32, device="mps", dtype=torch.float32)
+            b = torch.randn(32, 32, device="mps", dtype=torch.float32)
+            a_buf = make_buf("mat_a", a)
+            b_buf = make_buf("mat_b", b)
+            out_layout = ir.FixedLayout(
+                torch.device("mps"), torch.float32, [32, 32], [32, 1]
+            )
+            choices = []
+            MetalMMTemplate.add_choices(choices, out_layout, [a_buf, b_buf])
+            out_tb = choices[0].output_node()
+            self.assertIsInstance(out_tb, ir.TensorBox)
+            self.assertIsInstance(out_tb.data, ir.StorageBox)
+            buf = out_tb.data.data
+            self.assertIsInstance(buf, MetalTemplateBuffer)
+            self.assertEqual(buf.get_outputs(), [buf])
+
+            kernel, render = buf.make_kernel_render(buf)
+            self.assertIsInstance(kernel, MetalTemplateKernel)
+            src = kernel.codegen_template_body(None, None, [], {}, {}, None, render)
+            self.assertIn("compile_mps_shader", src)
+            self.assertIn("simdgroup_matrix<float, 8, 8>", src)
+
+            # 5. Non-contiguous strided slice + shared buffer mm(x, x) + addmm beta=0
+            a_wide = torch.randn(21, 40, device="mps", dtype=torch.float32)[:, ::2]
+            b_tall = torch.randn(40, 19, device="mps", dtype=torch.float32)[::2, :]
+            a_slice_buf = make_buf("a_slice", a_wide)
+            b_slice_buf = make_buf("b_slice", b_tall)
+            slice_layout = ir.FixedLayout(
+                torch.device("mps"), torch.float32, [21, 19], [19, 1]
+            )
+            slice_choices = []
+            MetalMMTemplate.add_choices(
+                slice_choices, slice_layout, [a_slice_buf, b_slice_buf]
+            )
+            self.assertEqual(len(slice_choices), 3)
+            out_slice = torch.empty(21, 19, device="mps", dtype=torch.float32)
+            slice_choices[1].to_callable()(a_wide, b_tall, out=out_slice)
+            torch.mps.synchronize()
+            self.assertEqual(out_slice, torch.mm(a_wide, b_tall), rtol=1e-4, atol=1e-4)
+
+            x_sq = torch.randn(24, 24, device="mps", dtype=torch.float32)
+            x_buf = make_buf("x_sq", x_sq)
+            sq_layout = ir.FixedLayout(
+                torch.device("mps"), torch.float32, [24, 24], [24, 1]
+            )
+            sq_choices = []
+            MetalMMTemplate.add_choices(sq_choices, sq_layout, [x_buf, x_buf])
+            self.assertEqual(len(sq_choices), 3)
+            out_sq = torch.empty(24, 24, device="mps", dtype=torch.float32)
+            sq_choices[0].to_callable()(x_sq, x_sq, out=out_sq)
+            torch.mps.synchronize()
+            self.assertEqual(out_sq, torch.mm(x_sq, x_sq), rtol=1e-4, atol=1e-4)
+
+            bad_caller = MetalTemplateCaller(
+                name="bad_metal_mm",
+                input_nodes=[a_buf, b_buf],
+                layout=out_layout,
+                make_kernel_render=buf.make_kernel_render,
+                bm=13,
+                bn=64,
+                bk=16,
+            )
+            bad_out = torch.empty(32, 32, device="mps", dtype=torch.float32)
+            self.assertEqual(bad_caller.benchmark(a, b, out=bad_out), float("inf"))
+
 
 @unittest.skipUnless(torch.backends.mps.is_available(), "MPS not available")
 @instantiate_parametrized_tests

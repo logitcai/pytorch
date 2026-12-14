@@ -1,0 +1,782 @@
+from __future__ import annotations
+
+import functools
+import itertools
+import logging
+from pathlib import Path
+from typing import Any, TYPE_CHECKING
+from unittest.mock import patch
+
+import sympy
+
+import torch
+from torch._utils_internal import get_file_path
+from torch.utils._cpp_embed_headers import _embed_headers
+from torch.utils._ordered_set import OrderedSet
+
+from .. import ir
+from ..codecache import code_hash
+from ..runtime.benchmarking import benchmarker
+from ..runtime.runtime_utils import compile_mps_shader
+from ..utils import ceildiv, sympy_index_symbol, sympy_product
+from ..virtualized import V
+from .common import IndentedBuffer, KernelTemplate
+from .mps import DTYPE_TO_METAL, MetalKernel, value_to_metal
+from .simd_kernel_features import SIMDKernelFeatures
+
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Iterable, Sequence
+
+
+log = logging.getLogger(__name__)
+
+_SUPPORTED_DTYPES = (torch.float32, torch.float16, torch.bfloat16)
+_SUPPORTED_BM = (16, 32, 64)
+_DEFAULT_BN = 64
+_DEFAULT_BK = 16
+
+
+@functools.lru_cache(maxsize=256)
+def _compile_metal_kernel(source: str, kernel_name: str) -> Any:
+    lib = compile_mps_shader(source)
+    return getattr(lib, kernel_name)
+
+
+class MetalTemplateBuffer(ir.TemplateBuffer):
+    """TemplateBuffer for Metal simdgroup_matrix GEMM kernels."""
+
+    def __init__(
+        self,
+        layout: ir.Layout,
+        inputs: Sequence[ir.IRNode],
+        make_kernel_render: Callable[..., Any] | None,
+        bm: int,
+        bn: int,
+        bk: int,
+        template_kwargs: dict[str, Any] | None = None,
+        mutated_inputs: Iterable[ir.IRNode] | None = None,
+    ) -> None:
+        super().__init__(
+            layout=layout,
+            inputs=inputs,
+            make_kernel_render=make_kernel_render,
+            mutated_inputs=mutated_inputs,
+        )
+        self.bm = bm
+        self.bn = bn
+        self.bk = bk
+        self.template_kwargs = dict(template_kwargs) if template_kwargs else {}
+        if self.name is not None:
+            self.epilogue_fusable_outputs = {self.name: self.name}
+
+    def get_outputs(self) -> list[ir.Buffer]:
+        return [self, *self.mutation_outputs]
+
+    def __str__(self) -> str:
+        return (
+            f"MetalTemplateBuffer(layout={self.layout}, "
+            f"bm={self.bm}, bn={self.bn}, bk={self.bk})"
+        )
+
+
+class MetalTemplateCaller(ir.ChoiceCaller):
+    """ChoiceCaller that compiles and benchmarks a MetalTemplateKernel on MPS."""
+
+    def __init__(
+        self,
+        name: str,
+        input_nodes: Sequence[ir.IRNode],
+        layout: ir.Layout,
+        make_kernel_render: Callable[..., Any],
+        bm: int,
+        bn: int,
+        bk: int,
+        has_bias: bool = False,
+        alpha: float | int = 1,
+        beta: float | int = 1,
+        description: str = "",
+        preview_src: str | None = None,
+        extra_args: tuple[Any, ...] = (),
+    ) -> None:
+        desc = description or f"metal_mm bm={bm} bn={bn} bk={bk}"
+        super().__init__(name, list(input_nodes), layout, desc)  # type: ignore[arg-type]
+        self.make_kernel_render = make_kernel_render
+        self.bm = bm
+        self.bn = bn
+        self.bk = bk
+        self.has_bias = has_bias
+        self.alpha = alpha
+        self.beta = beta
+        self._preview_src = preview_src
+        self._extra_args = tuple(extra_args)
+
+    def _is_valid_config(self) -> bool:
+        return (
+            self.bm in _SUPPORTED_BM
+            and self.bn == _DEFAULT_BN
+            and self.bk == _DEFAULT_BK
+            and self.layout.device.type == "mps"
+            and len(self.layout.size) == 2
+        )
+
+    def _prepare_kernel_inputs(self, args: tuple[Any, ...]) -> list[Any]:
+        unique_names = list(OrderedSet(node.get_name() for node in self.input_nodes))
+        if len(args) == len(unique_names):
+            return list(args)
+        if len(args) == len(self.input_nodes):
+            seen: dict[str, Any] = {}
+            for node, arg in zip(self.input_nodes, args):
+                seen.setdefault(node.get_name(), arg)
+            return [seen[name] for name in unique_names]
+        raise ValueError(
+            f"Expected {len(unique_names)} or {len(self.input_nodes)} input args, "
+            f"got {len(args)}"
+        )
+
+    def _get_compiled_fn(self) -> Any:
+        if not self._is_valid_config():
+            raise ValueError(
+                f"Invalid Metal GEMM tile config: bm={self.bm}, bn={self.bn}, bk={self.bk}"
+            )
+        if self._preview_src is None:
+            raise ValueError("Missing standalone Metal source for benchmarking")
+        return _compile_metal_kernel(self._preview_src, "generated_kernel")
+
+    def precompile(self) -> None:
+        if self._is_valid_config() and self._preview_src is not None:
+            _compile_metal_kernel(self._preview_src, "generated_kernel")
+
+    def to_callable(self) -> Callable[..., Any]:
+        compiled_fn = self._get_compiled_fn()
+        wn = 2
+        wm = 1 if self.bm <= 32 else 2
+        threads_per_group = wm * wn * 32
+
+        def run(*args: Any, out: torch.Tensor) -> None:
+            kernel_inputs = self._prepare_kernel_inputs(args)
+            m, n = int(out.shape[0]), int(out.shape[1])
+            threads = [
+                ceildiv(n, self.bn) * threads_per_group,
+                ceildiv(m, self.bm),
+                1,
+            ]
+            group_size = [threads_per_group, 1, 1]
+            compiled_fn(
+                out,
+                *kernel_inputs,
+                *self._extra_args,
+                threads=threads,
+                group_size=group_size,
+            )
+
+        return run
+
+    def benchmark(self, *args: Any, out: torch.Tensor) -> float:
+        if not self._is_valid_config():
+            return float("inf")
+        if out.ndim != 2 or out.shape[0] <= 0 or out.shape[1] <= 0:
+            return float("inf")
+        try:
+            fn = self.to_callable()
+            return float(benchmarker.benchmark(fn, args, {"out": out}, device="mps"))
+        except (SyntaxError, RuntimeError, ValueError, TypeError):
+            log.debug(
+                "MetalTemplateCaller benchmark failed for %s", self.name, exc_info=True
+            )
+            return float("inf")
+
+    def output_node(self) -> ir.TensorBox:
+        buffer = MetalTemplateBuffer(
+            layout=self.layout,
+            inputs=self.input_nodes,
+            make_kernel_render=self.make_kernel_render,
+            bm=self.bm,
+            bn=self.bn,
+            bk=self.bk,
+            template_kwargs={
+                "bm": self.bm,
+                "bn": self.bn,
+                "bk": self.bk,
+                "has_bias": self.has_bias,
+                "alpha": self.alpha,
+                "beta": self.beta,
+            },
+        )
+        if "ktc" in self.annotations:
+            buffer.annotations["ktc"] = self.annotations["ktc"]
+        return ir.TensorBox.create(buffer)
+
+    def call_name(self) -> str:
+        return self.name
+
+    def hash_key(self) -> str:
+        src_hash = code_hash(self._preview_src) if self._preview_src else self.name
+        return f"metal_mm_{self.bm}x{self.bn}x{self.bk}-{src_hash}"
+
+    def info_dict(self) -> dict[str, ir.PrimitiveInfoType | list[ir.PrimitiveInfoType]]:
+        return {
+            "backend": "Metal",
+            "bm": self.bm,
+            "bn": self.bn,
+            "bk": self.bk,
+            "has_bias": self.has_bias,
+        }
+
+    def __str__(self) -> str:
+        return f"MetalTemplateCaller({self.name}, bm={self.bm}, bn={self.bn}, bk={self.bk})"
+
+
+class MetalTemplateKernel(MetalKernel):
+    """Metal kernel codegen for simdgroup_matrix tiled GEMM templates."""
+
+    def __init__(
+        self,
+        kernel_name: str,
+        input_nodes: Sequence[ir.IRNode],
+        output_node: ir.IRNode,
+        bm: int,
+        bn: int = _DEFAULT_BN,
+        bk: int = _DEFAULT_BK,
+        has_bias: bool = False,
+        alpha: float | int = 1,
+        beta: float | int = 1,
+        hint_override: int | None = None,
+    ) -> None:
+        if bm not in _SUPPORTED_BM or bn != _DEFAULT_BN or bk != _DEFAULT_BK:
+            raise ValueError(
+                f"Unsupported Metal GEMM tile shape: bm={bm}, bn={bn}, bk={bk}"
+            )
+        numel = sympy_product(output_node.get_size())
+        super().__init__(
+            {"x": numel, "r0_": sympy.S.One},
+            features=SIMDKernelFeatures([], numel),
+        )
+        self.hint_override = hint_override
+        self.kernel_name = kernel_name
+        self.input_nodes = list(input_nodes)
+        self.output_node = output_node
+        self.bm = bm
+        self.bn = bn
+        self.bk = bk
+        self.wn = 2
+        self.wm = 1 if bm <= 32 else 2
+        self.num_sg = self.wm * self.wn
+        self.has_bias = has_bias
+        self.alpha = alpha
+        self.beta = beta
+        self.store_output_fusion_allowed_inputs: OrderedSet[str] = OrderedSet()
+        self.load_input_fusion_allowed_inputs: OrderedSet[str] = OrderedSet()
+        self.load_input_fused_inputs: OrderedSet[str] = OrderedSet()
+        self.store_output_fused_inputs: OrderedSet[str] = OrderedSet()
+
+    def _bias_index_args(
+        self, bias_node: ir.IRNode, row_sym: sympy.Expr, col_sym: sympy.Expr
+    ) -> list[sympy.Expr]:
+        bias_size = bias_node.get_size()
+        sizevars = V.graph.sizevars
+        if len(bias_size) == 1:
+            if sizevars.statically_known_equals(bias_size[0], 1):
+                return [sympy.S.Zero]
+            return [col_sym]
+        if len(bias_size) == 2:
+            r_idx = (
+                sympy.S.Zero
+                if sizevars.statically_known_equals(bias_size[0], 1)
+                else row_sym
+            )
+            c_idx = (
+                sympy.S.Zero
+                if sizevars.statically_known_equals(bias_size[1], 1)
+                else col_sym
+            )
+            return [r_idx, c_idx]
+        raise ValueError(f"Unsupported bias rank {len(bias_size)}: {bias_size}")
+
+    def render_metal_source(
+        self,
+        template_node: Any = None,
+        epilogue_nodes: Sequence[Any] | None = None,
+    ) -> str:
+        if epilogue_nodes:
+            raise NotImplementedError(
+                "Epilogue fusion is not yet supported in MetalTemplateKernel"
+            )
+
+        if self.has_bias:
+            if len(self.input_nodes) != 3:
+                raise ValueError(
+                    f"Expected 3 input nodes for addmm, got {len(self.input_nodes)}"
+                )
+            bias_node, a_node, b_node = self.input_nodes
+        else:
+            if len(self.input_nodes) != 2:
+                raise ValueError(
+                    f"Expected 2 input nodes for mm, got {len(self.input_nodes)}"
+                )
+            bias_node = None
+            a_node, b_node = self.input_nodes
+
+        out_name = self.output_node.get_name()
+        out_ptr = self.args.output(out_name)
+        out_dtype = self.output_node.get_dtype()
+        out_metal_t = DTYPE_TO_METAL[out_dtype]
+
+        buffer_dtypes: dict[str, torch.dtype] = {}
+        bias_ptr = ""
+        if bias_node is not None:
+            bias_ptr = self.args.input(bias_node.get_name())
+            buffer_dtypes[bias_node.get_name()] = bias_node.get_dtype()
+        a_ptr = self.args.input(a_node.get_name())
+        buffer_dtypes[a_node.get_name()] = a_node.get_dtype()
+        b_ptr = self.args.input(b_node.get_name())
+        buffer_dtypes[b_node.get_name()] = b_node.get_dtype()
+
+        row_sym = sympy_index_symbol("global_row")
+        col_sym = sympy_index_symbol("global_col")
+        k_sym = sympy_index_symbol("global_k")
+
+        with patch.object(ir.FlexibleLayout, "allow_indexing", True):
+            m_dim, k_dim = a_node.get_size()
+            _, n_dim = b_node.get_size()
+            a_index_str = self.index_to_str(a_node.make_indexer()([row_sym, k_sym]))
+            b_index_str = self.index_to_str(b_node.make_indexer()([k_sym, col_sym]))
+            out_index_str = self.index_to_str(
+                self.output_node.make_indexer()([row_sym, col_sym])
+            )
+            bias_index_str = ""
+            if bias_node is not None:
+                bias_idx_args = self._bias_index_args(bias_node, row_sym, col_sym)
+                bias_index_str = self.index_to_str(
+                    bias_node.make_indexer()(bias_idx_args)
+                )
+            m_str = self.index_to_str(sympy.sympify(m_dim))
+            n_str = self.index_to_str(sympy.sympify(n_dim))
+            k_str = self.index_to_str(sympy.sympify(k_dim))
+
+        bm, bn, bk = self.bm, self.bn, self.bk
+        wm, wn, num_sg = self.wm, self.wn, self.num_sg
+        threads_per_group = num_sg * 32
+        sg_m = bm // wm
+        sg_n = bn // wn
+        tm = sg_m // 8
+        tn = sg_n // 8
+        lda = bk + 1
+        ldb = bn + 1
+
+        code = IndentedBuffer()
+        for header in sorted(self.headers):
+            code.writeline(f"#include <c10/metal/{header}.h>")
+
+        code.writeline(f"[[max_total_threads_per_threadgroup({threads_per_group})]]")
+        code.writeline(f"kernel void {self.kernel_name}(")
+        with code.indent():
+            for outer, inner in self.args.output_buffers.items():
+                if outer in self.removed_buffers:
+                    continue
+                code.writeline(f"device {out_metal_t}* {inner},")
+            for outer, inner in self.args.input_buffers.items():
+                in_metal_t = DTYPE_TO_METAL[buffer_dtypes[outer]]
+                code.writeline(f"constant {in_metal_t}* {inner},")
+            for sizevar_name in self.args.sizevars.values():
+                code.writeline(f"constant long& {sizevar_name},")
+            code.writeline("uint3 tgid [[threadgroup_position_in_grid]],")
+            code.writeline("uint tid [[thread_index_in_threadgroup]],")
+            code.writeline("uint sg_id [[simdgroup_index_in_threadgroup]],")
+            code.writeline("uint simd_lid [[thread_index_in_simdgroup]]")
+        code.writeline(") {")
+
+        with code.indent():
+            code.writeline(f"const long M = {m_str};")
+            code.writeline(f"const long N = {n_str};")
+            code.writeline(f"const long K = {k_str};")
+            code.writeline(f"const uint block_m = tgid.y * {bm}u;")
+            code.writeline(f"const uint block_n = tgid.x * {bn}u;")
+            code.writeline(f"const uint warp_m = (sg_id / {wn}u) * {sg_m}u;")
+            code.writeline(f"const uint warp_n = (sg_id % {wn}u) * {sg_n}u;")
+            code.writeline(f"threadgroup float As[{bm}][{lda}];")
+            code.writeline(f"threadgroup float Bs[{bk}][{ldb}];")
+            code.writeline(f"metal::simdgroup_matrix<float, 8, 8> acc[{tm}][{tn}];")
+            code.writeline(f"for (int mi = 0; mi < {tm}; ++mi) {{")
+            with code.indent():
+                code.writeline(f"for (int ni = 0; ni < {tn}; ++ni) {{")
+                with code.indent():
+                    code.writeline(
+                        "acc[mi][ni] = metal::simdgroup_matrix<float, 8, 8>(0.0f);"
+                    )
+                code.writeline("}")
+            code.writeline("}")
+
+            code.writeline(f"for (long k_start = 0; k_start < K; k_start += {bk}) {{")
+            with code.indent():
+                code.writeline(
+                    "metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);"
+                )
+                code.writeline(
+                    f"for (uint i = tid; i < {bm * bk}u; i += {threads_per_group}u) {{"
+                )
+                with code.indent():
+                    code.writeline(f"uint r = i / {bk}u;")
+                    code.writeline(f"uint c = i % {bk}u;")
+                    code.writeline("long global_row = static_cast<long>(block_m + r);")
+                    code.writeline("long global_k = k_start + static_cast<long>(c);")
+                    code.writeline(
+                        f"As[r][c] = (global_row < M && global_k < K) "
+                        f"? static_cast<float>({a_ptr}[{a_index_str}]) : 0.0f;"
+                    )
+                code.writeline("}")
+
+                code.writeline(
+                    f"for (uint i = tid; i < {bk * bn}u; i += {threads_per_group}u) {{"
+                )
+                with code.indent():
+                    code.writeline(f"uint r = i / {bn}u;")
+                    code.writeline(f"uint c = i % {bn}u;")
+                    code.writeline("long global_k = k_start + static_cast<long>(r);")
+                    code.writeline("long global_col = static_cast<long>(block_n + c);")
+                    code.writeline(
+                        f"Bs[r][c] = (global_k < K && global_col < N) "
+                        f"? static_cast<float>({b_ptr}[{b_index_str}]) : 0.0f;"
+                    )
+                code.writeline("}")
+
+                code.writeline(
+                    "metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);"
+                )
+                code.writeline(f"for (int kk = 0; kk < {bk}; kk += 8) {{")
+                with code.indent():
+                    code.writeline(
+                        f"metal::simdgroup_matrix<float, 8, 8> a_frag[{tm}];"
+                    )
+                    code.writeline(
+                        f"metal::simdgroup_matrix<float, 8, 8> b_frag[{tn}];"
+                    )
+                    code.writeline(f"for (int mi = 0; mi < {tm}; ++mi) {{")
+                    with code.indent():
+                        code.writeline(
+                            f"metal::simdgroup_load(a_frag[mi], &As[warp_m + mi * 8][kk], {lda});"
+                        )
+                    code.writeline("}")
+                    code.writeline(f"for (int ni = 0; ni < {tn}; ++ni) {{")
+                    with code.indent():
+                        code.writeline(
+                            f"metal::simdgroup_load(b_frag[ni], &Bs[kk][warp_n + ni * 8], {ldb});"
+                        )
+                    code.writeline("}")
+                    code.writeline(f"for (int mi = 0; mi < {tm}; ++mi) {{")
+                    with code.indent():
+                        code.writeline(f"for (int ni = 0; ni < {tn}; ++ni) {{")
+                        with code.indent():
+                            code.writeline(
+                                "metal::simdgroup_multiply_accumulate("
+                                "acc[mi][ni], a_frag[mi], b_frag[ni], acc[mi][ni]);"
+                            )
+                        code.writeline("}")
+                    code.writeline("}")
+                code.writeline("}")
+            code.writeline("}")
+
+            code.writeline("const uint quad = simd_lid / 4u;")
+            code.writeline("const uint frag_m = (quad & 4u) + ((simd_lid / 2u) % 4u);")
+            code.writeline(
+                "const uint frag_n = (quad & 2u) * 2u + (simd_lid % 2u) * 2u;"
+            )
+            code.writeline(f"for (int mi = 0; mi < {tm}; ++mi) {{")
+            with code.indent():
+                code.writeline(
+                    "long global_row = static_cast<long>(block_m + warp_m + mi * 8u + frag_m);"
+                )
+                code.writeline("if (global_row >= M) {")
+                with code.indent():
+                    code.writeline("continue;")
+                code.writeline("}")
+                code.writeline(f"for (int ni = 0; ni < {tn}; ++ni) {{")
+                with code.indent():
+                    code.writeline("for (int elem = 0; elem < 2; ++elem) {")
+                    with code.indent():
+                        code.writeline(
+                            "long global_col = static_cast<long>(block_n + warp_n + ni * 8u + frag_n + elem);"
+                        )
+                        code.writeline("if (global_col < N) {")
+                        with code.indent():
+                            code.writeline(
+                                "float acc_val = acc[mi][ni].thread_elements()[elem];"
+                            )
+                            if self.has_bias:
+                                if self.alpha != 1:
+                                    alpha_str = value_to_metal(float(self.alpha))
+                                    code.writeline(
+                                        f"acc_val = acc_val * static_cast<float>({alpha_str});"
+                                    )
+                                if self.beta != 0:
+                                    code.writeline(
+                                        f"float bias_val = static_cast<float>({bias_ptr}[{bias_index_str}]);"
+                                    )
+                                    if self.beta == 1:
+                                        code.writeline("acc_val = acc_val + bias_val;")
+                                    else:
+                                        beta_str = value_to_metal(float(self.beta))
+                                        code.writeline(
+                                            f"acc_val = acc_val + static_cast<float>({beta_str}) * bias_val;"
+                                        )
+                            code.writeline(
+                                f"{out_ptr}[{out_index_str}] = static_cast<{out_metal_t}>(acc_val);"
+                            )
+                        code.writeline("}")
+                    code.writeline("}")
+                code.writeline("}")
+            code.writeline("}")
+        code.writeline("}")
+        return code.getvalue()
+
+    def render(
+        self,
+        template_node: Any = None,
+        epilogue_nodes: Sequence[Any] | None = None,
+    ) -> str:
+        metal_src = self.render_metal_source(
+            template_node=template_node, epilogue_nodes=epilogue_nodes
+        )
+        wrapper = IndentedBuffer()
+        if V.graph.cpp_wrapper:
+            wrapper.writeline('(R"MTL(')
+            headers = [f"#include <c10/metal/{h}.h>" for h in sorted(self.headers)]
+            body_lines = [
+                line + "\n"
+                for line in metal_src.splitlines()
+                if not line.strip().startswith("#include")
+            ]
+            embedded = _embed_headers(
+                [*[h + "\n" for h in headers], *body_lines],
+                [Path(get_file_path("torch")) / "include"],
+                OrderedSet(),  # type: ignore[arg-type]
+            )
+            wrapper.writeline(embedded)
+            wrapper.writeline(')MTL");')
+        else:
+            wrapper.writeline("compile_mps_shader('''")
+            with wrapper.indent():
+                for line in metal_src.splitlines():
+                    wrapper.writeline(line)
+            wrapper.writeline("''')")
+        return wrapper.getvalue()
+
+    def codegen_template_body(
+        self,
+        scheduling: Any,
+        template_node: Any,
+        epilogue_nodes: Sequence[Any],
+        buf_name_to_prologue_group: dict[str, Any],
+        store_output_input_producer_groups: dict[str, Any],
+        prologue_preserves_zero_mask_fn: Any,
+        render: Callable[[], Any],
+    ) -> str:
+        if buf_name_to_prologue_group or store_output_input_producer_groups:
+            raise NotImplementedError(
+                "Prologue fusion is not supported in MetalTemplateKernel"
+            )
+        with self:
+            rendered = render()
+        if not isinstance(rendered, str):
+            return rendered.finalize_remaining()
+        return rendered
+
+    def call_kernel(
+        self, name: str, node: Any = None, deallocate_ws: bool = True
+    ) -> None:
+        wrapper = V.graph.wrapper_code
+        for v in self.args.sizevars:
+            wrapper.ensure_size_computed(v)
+
+        _, call_args, _, arg_types = self.args.python_argdefs()
+        arg_name_to_type = {
+            str(call_arg): arg_type for call_arg, arg_type in zip(call_args, arg_types)
+        }
+
+        args = [*self.args.output_buffers.keys(), *self.args.input_buffers.keys()]
+        args = [arg for arg in args if arg not in self.removed_buffers]
+        args += [str(v) for v in self.args.sizevars]
+        arg_types = [arg_name_to_type[arg] for arg in args]
+
+        expr_printer = self.cexpr if V.graph.cpp_wrapper else self.pexpr
+        m_size, n_size = self.output_node.get_size()
+        threads_per_group = self.num_sg * 32
+        threads_x = ceildiv(n_size, self.bn) * threads_per_group
+        threads_y = ceildiv(m_size, self.bm)
+        threads = [expr_printer(threads_x), expr_printer(threads_y), "1"]
+        group_size = [str(threads_per_group), "1", "1"]
+
+        def format_threads(vals: list[str], kwarg: str) -> str:
+            if V.graph.cpp_wrapper:
+                casted = [f"static_cast<uint64_t>({t})" for t in vals]
+                return f"{{{', '.join(casted)}}}"
+            return f"{kwarg}=[{', '.join(vals)}]"
+
+        args.append(format_threads(threads, "threads"))
+        arg_types.append(list)
+        args.append(format_threads(group_size, "group_size"))
+        arg_types.append(list)
+
+        wrapper.generate_kernel_call(
+            name,
+            args,
+            device=torch.device(self.device_type),
+            triton=False,
+            arg_types=arg_types,
+        )
+
+
+class MetalMMTemplate(KernelTemplate):
+    """Metal simdgroup_matrix GEMM template for aten.mm and aten.addmm."""
+
+    index_counter = itertools.count()
+
+    @classmethod
+    def add_choices(
+        cls,
+        choices: list[ir.ChoiceCaller],
+        layout: ir.Layout,
+        input_nodes: Sequence[ir.IRNode],
+        alpha: float | int = 1,
+        beta: float | int = 1,
+        has_bias: bool = False,
+    ) -> None:
+        if layout.device.type != "mps":
+            return
+        if len(layout.size) != 2:
+            return
+        if has_bias:
+            if len(input_nodes) != 3:
+                return
+            bias_node, a_node, b_node = input_nodes
+        else:
+            if len(input_nodes) != 2:
+                return
+            bias_node = None
+            a_node, b_node = input_nodes
+
+        dtype = layout.dtype
+        if dtype not in _SUPPORTED_DTYPES:
+            return
+        if a_node.get_dtype() != dtype or b_node.get_dtype() != dtype:
+            return
+        if bias_node is not None and bias_node.get_dtype() != dtype:
+            return
+
+        a_size = a_node.get_size()
+        b_size = b_node.get_size()
+        if len(a_size) != 2 or len(b_size) != 2:
+            return
+
+        m_dim, k1_dim = a_size
+        k2_dim, n_dim = b_size
+        out_m, out_n = layout.size
+        sizevars = V.graph.sizevars
+        if not (
+            sizevars.statically_known_equals(k1_dim, k2_dim)
+            and sizevars.statically_known_equals(m_dim, out_m)
+            and sizevars.statically_known_equals(n_dim, out_n)
+        ):
+            return
+
+        for dim in (m_dim, n_dim, k1_dim):
+            if (
+                sizevars.statically_known_leq(dim, 0)
+                or sizevars.optimization_hint(dim, fallback=1) <= 0
+            ):
+                return
+
+        if bias_node is not None:
+            bias_size = bias_node.get_size()
+            if len(bias_size) == 1:
+                if not (
+                    sizevars.statically_known_equals(bias_size[0], n_dim)
+                    or sizevars.statically_known_equals(bias_size[0], 1)
+                ):
+                    return
+            elif len(bias_size) == 2:
+                if not (
+                    (
+                        sizevars.statically_known_equals(bias_size[0], m_dim)
+                        or sizevars.statically_known_equals(bias_size[0], 1)
+                    )
+                    and (
+                        sizevars.statically_known_equals(bias_size[1], n_dim)
+                        or sizevars.statically_known_equals(bias_size[1], 1)
+                    )
+                ):
+                    return
+            else:
+                return
+
+        bn = _DEFAULT_BN
+        bk = _DEFAULT_BK
+        preview_out = ir.Buffer(name="buf_out", layout=layout)
+
+        for bm in _SUPPORTED_BM:
+            choice_idx = next(cls.index_counter)
+            name = f"metal_mm_{bm}x{bn}x{bk}_{choice_idx}"
+            with (
+                patch.object(
+                    V.graph, "get_dtype", KernelTemplate._fake_get_dtype(preview_out)
+                ),
+                patch.object(ir.FlexibleLayout, "allow_indexing", True),
+            ):
+                preview_kernel = MetalTemplateKernel(
+                    kernel_name="generated_kernel",
+                    input_nodes=input_nodes,
+                    output_node=preview_out,
+                    bm=bm,
+                    bn=bn,
+                    bk=bk,
+                    has_bias=has_bias,
+                    alpha=alpha,
+                    beta=beta,
+                )
+                preview_src = preview_kernel.render_metal_source()
+                extra_args = tuple(
+                    sizevars.optimization_hints(preview_kernel.args.sizevars.keys())
+                )
+
+            def make_kernel_render(
+                out_node: ir.IRNode,
+                hint_override: int | None = None,
+                *,
+                _bm: int = bm,
+                _bn: int = bn,
+                _bk: int = bk,
+            ) -> tuple[MetalTemplateKernel, Callable[[], str]]:
+                render_kernel = MetalTemplateKernel(
+                    kernel_name="generated_kernel",
+                    input_nodes=input_nodes,
+                    output_node=out_node,
+                    bm=_bm,
+                    bn=_bn,
+                    bk=_bk,
+                    has_bias=has_bias,
+                    alpha=alpha,
+                    beta=beta,
+                    hint_override=hint_override,
+                )
+
+                def render() -> str:
+                    return render_kernel.render()
+
+                return render_kernel, render
+
+            choices.append(
+                MetalTemplateCaller(
+                    name=name,
+                    input_nodes=input_nodes,
+                    layout=layout,
+                    make_kernel_render=make_kernel_render,
+                    bm=bm,
+                    bn=bn,
+                    bk=bk,
+                    has_bias=has_bias,
+                    alpha=alpha,
+                    beta=beta,
+                    preview_src=preview_src,
+                    extra_args=extra_args,
+                )
+            )
