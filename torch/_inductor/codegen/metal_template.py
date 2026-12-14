@@ -43,6 +43,22 @@ _SUPPORTED_DTYPES = (torch.float32, torch.float16, torch.bfloat16)
 _SUPPORTED_BM = (16, 32, 64)
 _DEFAULT_BN = 64
 _DEFAULT_BK = 16
+_INT32_MAX = 2147483647
+
+
+def _tile_warp_grid(bm: int, bn: int) -> tuple[int, int]:
+    return (2, 2)
+
+
+def is_metal_template_buffer(buf: Any) -> bool:
+    if isinstance(buf, MetalTemplateBuffer):
+        return True
+    if isinstance(buf, ir.MultiTemplateBuffer):
+        if buf._render_kind == "metal":
+            return True
+        if buf._render_kind is None:
+            return any(isinstance(c, MetalTemplateCaller) for c in buf.choices)
+    return False
 
 
 @functools.lru_cache(maxsize=256)
@@ -155,9 +171,7 @@ def _collect_expr_sizevar_symbols(
             sizevar_syms.add(sym)
 
 
-def _count_template_sizevars(
-    template_buf: MetalTemplateBuffer, node1: Any, node2: Any
-) -> int:
+def _count_template_sizevars(template_buf: Any, node1: Any, node2: Any) -> int:
     from ..dependencies import MemoryDep
 
     sizevar_syms: OrderedSet[sympy.Symbol] = OrderedSet()
@@ -196,7 +210,7 @@ def can_fuse_metal_template_epilogue(
     from .. import scheduler
 
     template_buf = node1.get_template_node()
-    if not isinstance(template_buf, MetalTemplateBuffer):
+    if not is_metal_template_buffer(template_buf):
         return False, "MPS does not fuse into external templates"
     if node2.is_template():
         return False, "MPS does not fuse into templates as consumers"
@@ -321,6 +335,8 @@ def can_fuse_metal_template_epilogue(
 class MetalTemplateCaller(ir.ChoiceCaller):
     """ChoiceCaller that compiles and benchmarks a MetalTemplateKernel on MPS."""
 
+    supports_epilogue_fusion: bool = True
+
     def __init__(
         self,
         name: str,
@@ -385,10 +401,15 @@ class MetalTemplateCaller(ir.ChoiceCaller):
         if self._is_valid_config() and self._preview_src is not None:
             _compile_metal_kernel(self._preview_src, "generated_kernel")
 
+    def get_make_kernel_render(self) -> Any:
+        return self.make_kernel_render
+
+    def supports_reduction_epilogue(self, epilogue: Any) -> bool:
+        return False
+
     def to_callable(self) -> Callable[..., Any]:
         compiled_fn = self._get_compiled_fn()
-        wn = 2
-        wm = 1 if self.bm <= 32 else 2
+        wm, wn = _tile_warp_grid(self.bm, self.bn)
         threads_per_group = wm * wn * 32
 
         def run(*args: Any, out: torch.Tensor) -> None:
@@ -497,8 +518,7 @@ class MetalTemplateKernel(MetalKernel):
         self.bm = bm
         self.bn = bn
         self.bk = bk
-        self.wn = 2
-        self.wm = 1 if bm <= 32 else 2
+        self.wm, self.wn = _tile_warp_grid(bm, bn)
         self.num_sg = self.wm * self.wn
         self.has_bias = has_bias
         self.alpha = alpha
@@ -715,6 +735,300 @@ class MetalTemplateKernel(MetalKernel):
                 self._epilogue_expected_coord_index = prev_expected_coord
                 self._epilogue_buffer_dtypes = prev_epilogue_buffer_dtypes
 
+    def _emit_point_epilogue_and_store(
+        self,
+        *,
+        out_ptr: str,
+        out_index_str: str,
+        out_metal_t: str,
+        bias_ptr: str,
+        bias_index_str: str,
+        keep_template_output: bool,
+        epilogue_src: str,
+    ) -> IndentedBuffer:
+        code = IndentedBuffer()
+        if self.alpha != 1:
+            alpha_str = value_to_metal(float(self.alpha))
+            code.writeline(f"acc_val = acc_val * static_cast<float>({alpha_str});")
+        if self.has_bias and self.beta != 0:
+            code.writeline(
+                f"float bias_val = static_cast<float>({bias_ptr}[{bias_index_str}]);"
+            )
+            if self.beta == 1:
+                code.writeline("acc_val = acc_val + bias_val;")
+            else:
+                beta_str = value_to_metal(float(self.beta))
+                code.writeline(
+                    f"acc_val = acc_val + static_cast<float>({beta_str}) * bias_val;"
+                )
+        if keep_template_output:
+            code.writeline(
+                f"{out_ptr}[{out_index_str}] = static_cast<{out_metal_t}>(acc_val);"
+            )
+        if epilogue_src:
+            code.splice(epilogue_src)
+        return code
+
+    def _emit_simdgroup_gemm_body(
+        self,
+        *,
+        mat_metal_t: str,
+        a_ptr: str,
+        b_ptr: str,
+        a_index_str: str,
+        b_index_str: str,
+        a_row_major: bool,
+        b_row_major: bool,
+        point_epilogue_code: IndentedBuffer,
+    ) -> IndentedBuffer:
+        bm, bn, bk = self.bm, self.bn, self.bk
+        wm, wn, num_sg = self.wm, self.wn, self.num_sg
+        threads_per_group = num_sg * 32
+        sg_m = bm // wm
+        sg_n = bn // wn
+        tm = sg_m // 8
+        tn = sg_n // 8
+        # kMatmulTilePad = 8 avoids threadgroup memory bank conflicts (Matmul.h).
+        lda = bk + 8
+        ldb = bn + 8
+
+        code = IndentedBuffer()
+        code.writeline(f"const uint warp_m = (sg_id / {wn}u) * {sg_m}u;")
+        code.writeline(f"const uint warp_n = (sg_id % {wn}u) * {sg_n}u;")
+        code.writeline(f"threadgroup {mat_metal_t} As[{bm}][{lda}];")
+        code.writeline(f"threadgroup {mat_metal_t} Bs[{bk}][{ldb}];")
+        code.writeline(f"metal::simdgroup_matrix<float, 8, 8> acc[{tm}][{tn}];")
+        code.writeline(f"for (int mi = 0; mi < {tm}; ++mi) {{")
+        with code.indent():
+            code.writeline(f"for (int ni = 0; ni < {tn}; ++ni) {{")
+            with code.indent():
+                code.writeline(
+                    "acc[mi][ni] = metal::simdgroup_matrix<float, 8, 8>(0.0f);"
+                )
+            code.writeline("}")
+        code.writeline("}")
+
+        code.writeline(f"for (long k_start = 0; k_start < K; k_start += {bk}) {{")
+        with code.indent():
+            code.writeline(
+                "metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);"
+            )
+            code.writeline(
+                f"for (uint i = tid; i < {bm * bk}u; i += {threads_per_group}u) {{"
+            )
+            with code.indent():
+                if a_row_major:
+                    code.writeline(f"uint r = i / {bk}u;")
+                    code.writeline(f"uint c = i % {bk}u;")
+                else:
+                    code.writeline(f"uint r = i % {bm}u;")
+                    code.writeline(f"uint c = i / {bm}u;")
+                code.writeline("long global_row = static_cast<long>(block_m + r);")
+                code.writeline("long global_k = k_start + static_cast<long>(c);")
+                code.writeline(
+                    f"As[r][c] = (global_row < M && global_k < K) "
+                    f"? static_cast<{mat_metal_t}>({a_ptr}[{a_index_str}]) "
+                    f": static_cast<{mat_metal_t}>(0);"
+                )
+            code.writeline("}")
+
+            code.writeline(
+                f"for (uint i = tid; i < {bk * bn}u; i += {threads_per_group}u) {{"
+            )
+            with code.indent():
+                if b_row_major:
+                    code.writeline(f"uint r = i / {bn}u;")
+                    code.writeline(f"uint c = i % {bn}u;")
+                else:
+                    code.writeline(f"uint r = i % {bk}u;")
+                    code.writeline(f"uint c = i / {bk}u;")
+                code.writeline("long global_k = k_start + static_cast<long>(r);")
+                code.writeline("long global_col = static_cast<long>(block_n + c);")
+                code.writeline(
+                    f"Bs[r][c] = (global_k < K && global_col < N) "
+                    f"? static_cast<{mat_metal_t}>({b_ptr}[{b_index_str}]) "
+                    f": static_cast<{mat_metal_t}>(0);"
+                )
+            code.writeline("}")
+
+            code.writeline(
+                "metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);"
+            )
+            code.writeline(f"for (int kk = 0; kk < {bk}; kk += 8) {{")
+            with code.indent():
+                code.writeline(
+                    f"metal::simdgroup_matrix<{mat_metal_t}, 8, 8> a_frag[{tm}];"
+                )
+                code.writeline(
+                    f"metal::simdgroup_matrix<{mat_metal_t}, 8, 8> b_frag[{tn}];"
+                )
+                code.writeline(f"for (int mi = 0; mi < {tm}; ++mi) {{")
+                with code.indent():
+                    code.writeline(
+                        f"metal::simdgroup_load(a_frag[mi], &As[warp_m + mi * 8][kk], {lda});"
+                    )
+                code.writeline("}")
+                code.writeline(f"for (int ni = 0; ni < {tn}; ++ni) {{")
+                with code.indent():
+                    code.writeline(
+                        f"metal::simdgroup_load(b_frag[ni], &Bs[kk][warp_n + ni * 8], {ldb});"
+                    )
+                code.writeline("}")
+                code.writeline(f"for (int mi = 0; mi < {tm}; ++mi) {{")
+                with code.indent():
+                    code.writeline(f"for (int ni = 0; ni < {tn}; ++ni) {{")
+                    with code.indent():
+                        code.writeline(
+                            "metal::simdgroup_multiply_accumulate("
+                            "acc[mi][ni], a_frag[mi], b_frag[ni], acc[mi][ni]);"
+                        )
+                    code.writeline("}")
+                code.writeline("}")
+            code.writeline("}")
+        code.writeline("}")
+
+        code.writeline("const uint quad = simd_lid / 4u;")
+        code.writeline("const uint frag_m = (quad & 4u) + ((simd_lid / 2u) % 4u);")
+        code.writeline("const uint frag_n = (quad & 2u) * 2u + (simd_lid % 2u) * 2u;")
+        code.writeline(f"for (int mi = 0; mi < {tm}; ++mi) {{")
+        with code.indent():
+            code.writeline(
+                "long global_row = static_cast<long>(block_m + warp_m + mi * 8u + frag_m);"
+            )
+            code.writeline("if (global_row >= M) {")
+            with code.indent():
+                code.writeline("continue;")
+            code.writeline("}")
+            code.writeline(f"for (int ni = 0; ni < {tn}; ++ni) {{")
+            with code.indent():
+                code.writeline("for (int elem = 0; elem < 2; ++elem) {")
+                with code.indent():
+                    code.writeline(
+                        "long global_col = static_cast<long>(block_n + warp_n + ni * 8u + frag_n + elem);"
+                    )
+                    code.writeline("if (global_col < N) {")
+                    with code.indent():
+                        code.writeline(
+                            "float acc_val = acc[mi][ni].thread_elements()[elem];"
+                        )
+                        code.splice(point_epilogue_code)
+                    code.writeline("}")
+                code.writeline("}")
+            code.writeline("}")
+        code.writeline("}")
+        return code
+
+    def _emit_mpp_gemm_body(
+        self,
+        *,
+        mat_metal_t: str,
+        a_ptr: str,
+        b_ptr: str,
+        a_base_str: str,
+        b_base_str: str,
+        a_st_m_str: str,
+        a_st_k_str: str,
+        b_st_k_str: str,
+        b_st_n_str: str,
+        ta: bool,
+        tb: bool,
+        point_epilogue_code: IndentedBuffer,
+    ) -> IndentedBuffer:
+        bm, bn, num_sg = self.bm, self.bn, self.num_sg
+        ta_str = "true" if ta else "false"
+        tb_str = "true" if tb else "false"
+        relaxed_str = "false" if mat_metal_t == "float" else "true"
+        if ta:
+            a_ext_str = "metal::dextents<int32_t, 2>(tile_rows, static_cast<int>(K))"
+            a_str_arr = f"metal::array<int32_t, 2>{{1, static_cast<int>({a_st_k_str})}}"
+        else:
+            a_ext_str = "metal::dextents<int32_t, 2>(static_cast<int>(K), tile_rows)"
+            a_str_arr = f"metal::array<int32_t, 2>{{1, static_cast<int>({a_st_m_str})}}"
+        if tb:
+            b_ext_str = "metal::dextents<int32_t, 2>(static_cast<int>(K), tile_cols)"
+            b_str_arr = f"metal::array<int32_t, 2>{{1, static_cast<int>({b_st_n_str})}}"
+        else:
+            b_ext_str = "metal::dextents<int32_t, 2>(tile_cols, static_cast<int>(K))"
+            b_str_arr = f"metal::array<int32_t, 2>{{1, static_cast<int>({b_st_k_str})}}"
+
+        code = IndentedBuffer()
+        code.writeline("(void)tid;")
+        code.writeline("(void)sg_id;")
+        code.writeline("(void)simd_lid;")
+        code.writeline(
+            "if (static_cast<long>(block_m) >= M || static_cast<long>(block_n) >= N) {"
+        )
+        with code.indent():
+            code.writeline("return;")
+        code.writeline("}")
+        code.writeline("constexpr auto mpp_desc = mpp::tensor_ops::matmul2d_descriptor(")
+        with code.indent():
+            code.writeline(f"{bm}, {bn}, static_cast<int>(metal::dynamic_extent),")
+            code.writeline(f"{ta_str}, {tb_str}, {relaxed_str},")
+            code.writeline("mpp::tensor_ops::matmul2d_descriptor::mode::multiply);")
+        code.writeline(
+            f"mpp::tensor_ops::matmul2d<mpp_desc, metal::execution_simdgroups<{num_sg}>> mpp_op;"
+        )
+        code.writeline(
+            f"const int tile_rows = static_cast<int>(metal::min(static_cast<long>({bm}), M - static_cast<long>(block_m)));"
+        )
+        code.writeline(
+            f"const int tile_cols = static_cast<int>(metal::min(static_cast<long>({bn}), N - static_cast<long>(block_n)));"
+        )
+        code.writeline(
+            f"metal::tensor<device {mat_metal_t}, metal::dextents<int32_t, 2>, metal::tensor_inline> mpp_a("
+        )
+        with code.indent():
+            code.writeline(
+                f"const_cast<device {mat_metal_t}*>({a_ptr} + ({a_base_str}) + static_cast<long>(block_m) * ({a_st_m_str})),"
+            )
+            code.writeline(f"{a_ext_str},")
+            code.writeline(f"{a_str_arr});")
+        code.writeline(
+            f"metal::tensor<device {mat_metal_t}, metal::dextents<int32_t, 2>, metal::tensor_inline> mpp_b("
+        )
+        with code.indent():
+            code.writeline(
+                f"const_cast<device {mat_metal_t}*>({b_ptr} + ({b_base_str}) + static_cast<long>(block_n) * ({b_st_n_str})),"
+            )
+            code.writeline(f"{b_ext_str},")
+            code.writeline(f"{b_str_arr});")
+        code.writeline(
+            "auto mpp_acc = mpp_op.template get_destination_cooperative_tensor<decltype(mpp_a), decltype(mpp_b), float>();"
+        )
+        code.writeline("if (K == 0) {")
+        with code.indent():
+            code.writeline("#pragma clang loop unroll(full)")
+            code.writeline("for (uint16_t i = 0; i < mpp_acc.get_capacity(); ++i) {")
+            with code.indent():
+                code.writeline("mpp_acc[i] = 0.0f;")
+            code.writeline("}")
+        code.writeline("} else {")
+        with code.indent():
+            code.writeline("mpp_op.run(mpp_a, mpp_b, mpp_acc);")
+        code.writeline("}")
+        code.writeline("#pragma clang loop unroll(full)")
+        code.writeline("for (uint16_t i = 0; i < mpp_acc.get_capacity(); ++i) {")
+        with code.indent():
+            code.writeline("if (!mpp_acc.is_valid_element(i)) {")
+            with code.indent():
+                code.writeline("continue;")
+            code.writeline("}")
+            code.writeline("auto mpp_coord = mpp_acc.get_multidimensional_index(i);")
+            code.writeline(
+                "long global_col = static_cast<long>(block_n) + static_cast<long>(mpp_coord[0]);"
+            )
+            code.writeline(
+                "long global_row = static_cast<long>(block_m) + static_cast<long>(mpp_coord[1]);"
+            )
+            code.writeline("if (global_row < M && global_col < N) {")
+            with code.indent():
+                code.writeline("float acc_val = mpp_acc[i];")
+                code.splice(point_epilogue_code)
+            code.writeline("}")
+        code.writeline("}")
+        return code
+
     def render_metal_source(
         self,
         template_node: Any = None,
@@ -783,6 +1097,18 @@ class MetalTemplateKernel(MetalKernel):
         col_sym = sympy_index_symbol("global_col")
         k_sym = sympy_index_symbol("global_k")
 
+        a_dtype = a_node.get_dtype()
+        b_dtype = b_node.get_dtype()
+        can_emit_mpp = a_dtype == b_dtype and a_dtype in _SUPPORTED_DTYPES
+        ta = False
+        tb = False
+        a_base_str = ""
+        b_base_str = ""
+        a_st_m_str = ""
+        a_st_k_str = ""
+        b_st_k_str = ""
+        b_st_n_str = ""
+
         with patch.object(ir.FlexibleLayout, "allow_indexing", True):
             m_dim, k_dim = a_node.get_size()
             _, n_dim = b_node.get_size()
@@ -805,6 +1131,55 @@ class MetalTemplateKernel(MetalKernel):
             n_str = self.index_to_str(sympy.sympify(n_dim))
             k_str = self.index_to_str(sympy.sympify(k_dim))
 
+            if can_emit_mpp:
+                if len(a_stride) != 2 or len(b_stride) != 2:
+                    can_emit_mpp = False
+                elif not all(
+                    V.graph.sizevars.statically_known_geq(st, 0)
+                    for st in (*a_stride, *b_stride)
+                ):
+                    can_emit_mpp = False
+                else:
+                    if V.graph.sizevars.statically_known_equals(a_stride[1], 1):
+                        ta = False
+                    elif V.graph.sizevars.statically_known_equals(a_stride[0], 1):
+                        ta = True
+                    else:
+                        can_emit_mpp = False
+                    if can_emit_mpp:
+                        if V.graph.sizevars.statically_known_equals(b_stride[1], 1):
+                            tb = False
+                        elif V.graph.sizevars.statically_known_equals(b_stride[0], 1):
+                            tb = True
+                        else:
+                            can_emit_mpp = False
+
+            if can_emit_mpp:
+                a_base_expr = a_node.make_indexer()([sympy.S.Zero, sympy.S.Zero])
+                a_full_expr = a_node.make_indexer()([row_sym, k_sym])
+                b_base_expr = b_node.make_indexer()([sympy.S.Zero, sympy.S.Zero])
+                b_full_expr = b_node.make_indexer()([k_sym, col_sym])
+                if (
+                    sympy.simplify(
+                        a_full_expr
+                        - (a_base_expr + row_sym * a_stride[0] + k_sym * a_stride[1])
+                    )
+                    != 0
+                    or sympy.simplify(
+                        b_full_expr
+                        - (b_base_expr + k_sym * b_stride[0] + col_sym * b_stride[1])
+                    )
+                    != 0
+                ):
+                    can_emit_mpp = False
+                else:
+                    a_base_str = self.index_to_str(sympy.sympify(a_base_expr))
+                    b_base_str = self.index_to_str(sympy.sympify(b_base_expr))
+                    a_st_m_str = self.index_to_str(sympy.sympify(a_stride[0]))
+                    a_st_k_str = self.index_to_str(sympy.sympify(a_stride[1]))
+                    b_st_k_str = self.index_to_str(sympy.sympify(b_stride[0]))
+                    b_st_n_str = self.index_to_str(sympy.sympify(b_stride[1]))
+
         epilogue_src = ""
         if ep_list:
             epilogue_src = self._lower_epilogue_nodes(
@@ -815,28 +1190,45 @@ class MetalTemplateKernel(MetalKernel):
                 keep_template_output,
             )
 
-        bm, bn, bk = self.bm, self.bn, self.bk
-        wm, wn, num_sg = self.wm, self.wn, self.num_sg
-        threads_per_group = num_sg * 32
-        sg_m = bm // wm
-        sg_n = bn // wn
-        tm = sg_m // 8
-        tn = sg_n // 8
-        # kMatmulTilePad = 8 avoids threadgroup memory bank conflicts (Matmul.h).
-        lda = bk + 8
-        ldb = bn + 8
+        bm, bn = self.bm, self.bn
+        threads_per_group = self.num_sg * 32
         a_row_major = V.graph.sizevars.statically_known_equals(a_stride[1], 1)
         b_row_major = V.graph.sizevars.statically_known_equals(b_stride[1], 1)
-        a_dtype = a_node.get_dtype()
-        b_dtype = b_node.get_dtype()
         if a_dtype == b_dtype and a_dtype in _SUPPORTED_DTYPES:
             mat_metal_t = DTYPE_TO_METAL[a_dtype]
         else:
             mat_metal_t = "float"
 
+        mpp_statically_fits = False
+        if can_emit_mpp:
+            self.headers.add("common")
+            k_max_idx = sympy.Max(sympy.sympify(k_dim) - 1, 0)
+            fit_exprs = (
+                m_dim,
+                n_dim,
+                k_dim,
+                a_stride[0],
+                a_stride[1],
+                b_stride[0],
+                b_stride[1],
+                (bm - 1) * a_stride[0] + k_max_idx * a_stride[1],
+                k_max_idx * b_stride[0] + (bn - 1) * b_stride[1],
+            )
+            mpp_statically_fits = all(
+                V.graph.sizevars.statically_known_leq(expr, _INT32_MAX)
+                for expr in fit_exprs
+            )
+
         code = IndentedBuffer()
         for header in sorted(self.headers):
             code.writeline(f"#include <c10/metal/{header}.h>")
+        if can_emit_mpp:
+            code.writeline("#if C10_METAL_HAS_MPP")
+            code.writeline(
+                "#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>"
+            )
+            code.writeline("#include <metal_cooperative_tensor>")
+            code.writeline("#endif")
 
         code.writeline(f"[[max_total_threads_per_threadgroup({threads_per_group})]]")
         code.writeline(f"kernel void {self.kernel_name}(")
@@ -886,152 +1278,93 @@ class MetalTemplateKernel(MetalKernel):
             code.writeline(f"const long K = {k_str};")
             code.writeline(f"const uint block_m = tgid.y * {bm}u;")
             code.writeline(f"const uint block_n = tgid.x * {bn}u;")
-            code.writeline(f"const uint warp_m = (sg_id / {wn}u) * {sg_m}u;")
-            code.writeline(f"const uint warp_n = (sg_id % {wn}u) * {sg_n}u;")
-            code.writeline(f"threadgroup {mat_metal_t} As[{bm}][{lda}];")
-            code.writeline(f"threadgroup {mat_metal_t} Bs[{bk}][{ldb}];")
-            code.writeline(f"metal::simdgroup_matrix<float, 8, 8> acc[{tm}][{tn}];")
-            code.writeline(f"for (int mi = 0; mi < {tm}; ++mi) {{")
-            with code.indent():
-                code.writeline(f"for (int ni = 0; ni < {tn}; ++ni) {{")
-                with code.indent():
-                    code.writeline(
-                        "acc[mi][ni] = metal::simdgroup_matrix<float, 8, 8>(0.0f);"
-                    )
-                code.writeline("}")
-            code.writeline("}")
-
-            code.writeline(f"for (long k_start = 0; k_start < K; k_start += {bk}) {{")
-            with code.indent():
-                code.writeline(
-                    "metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);"
-                )
-                code.writeline(
-                    f"for (uint i = tid; i < {bm * bk}u; i += {threads_per_group}u) {{"
-                )
-                with code.indent():
-                    if a_row_major:
-                        code.writeline(f"uint r = i / {bk}u;")
-                        code.writeline(f"uint c = i % {bk}u;")
-                    else:
-                        code.writeline(f"uint r = i % {bm}u;")
-                        code.writeline(f"uint c = i / {bm}u;")
-                    code.writeline("long global_row = static_cast<long>(block_m + r);")
-                    code.writeline("long global_k = k_start + static_cast<long>(c);")
-                    code.writeline(
-                        f"As[r][c] = (global_row < M && global_k < K) "
-                        f"? static_cast<{mat_metal_t}>({a_ptr}[{a_index_str}]) "
-                        f": static_cast<{mat_metal_t}>(0);"
-                    )
-                code.writeline("}")
-
-                code.writeline(
-                    f"for (uint i = tid; i < {bk * bn}u; i += {threads_per_group}u) {{"
-                )
-                with code.indent():
-                    if b_row_major:
-                        code.writeline(f"uint r = i / {bn}u;")
-                        code.writeline(f"uint c = i % {bn}u;")
-                    else:
-                        code.writeline(f"uint r = i % {bk}u;")
-                        code.writeline(f"uint c = i / {bk}u;")
-                    code.writeline("long global_k = k_start + static_cast<long>(r);")
-                    code.writeline("long global_col = static_cast<long>(block_n + c);")
-                    code.writeline(
-                        f"Bs[r][c] = (global_k < K && global_col < N) "
-                        f"? static_cast<{mat_metal_t}>({b_ptr}[{b_index_str}]) "
-                        f": static_cast<{mat_metal_t}>(0);"
-                    )
-                code.writeline("}")
-
-                code.writeline(
-                    "metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);"
-                )
-                code.writeline(f"for (int kk = 0; kk < {bk}; kk += 8) {{")
-                with code.indent():
-                    code.writeline(
-                        f"metal::simdgroup_matrix<{mat_metal_t}, 8, 8> a_frag[{tm}];"
-                    )
-                    code.writeline(
-                        f"metal::simdgroup_matrix<{mat_metal_t}, 8, 8> b_frag[{tn}];"
-                    )
-                    code.writeline(f"for (int mi = 0; mi < {tm}; ++mi) {{")
-                    with code.indent():
-                        code.writeline(
-                            f"metal::simdgroup_load(a_frag[mi], &As[warp_m + mi * 8][kk], {lda});"
-                        )
-                    code.writeline("}")
-                    code.writeline(f"for (int ni = 0; ni < {tn}; ++ni) {{")
-                    with code.indent():
-                        code.writeline(
-                            f"metal::simdgroup_load(b_frag[ni], &Bs[kk][warp_n + ni * 8], {ldb});"
-                        )
-                    code.writeline("}")
-                    code.writeline(f"for (int mi = 0; mi < {tm}; ++mi) {{")
-                    with code.indent():
-                        code.writeline(f"for (int ni = 0; ni < {tn}; ++ni) {{")
-                        with code.indent():
-                            code.writeline(
-                                "metal::simdgroup_multiply_accumulate("
-                                "acc[mi][ni], a_frag[mi], b_frag[ni], acc[mi][ni]);"
-                            )
-                        code.writeline("}")
-                    code.writeline("}")
-                code.writeline("}")
-            code.writeline("}")
-
-            code.writeline("const uint quad = simd_lid / 4u;")
-            code.writeline("const uint frag_m = (quad & 4u) + ((simd_lid / 2u) % 4u);")
-            code.writeline(
-                "const uint frag_n = (quad & 2u) * 2u + (simd_lid % 2u) * 2u;"
+            point_epilogue_code = self._emit_point_epilogue_and_store(
+                out_ptr=out_ptr,
+                out_index_str=out_index_str,
+                out_metal_t=out_metal_t,
+                bias_ptr=bias_ptr,
+                bias_index_str=bias_index_str,
+                keep_template_output=keep_template_output,
+                epilogue_src=epilogue_src,
             )
-            code.writeline(f"for (int mi = 0; mi < {tm}; ++mi) {{")
-            with code.indent():
-                code.writeline(
-                    "long global_row = static_cast<long>(block_m + warp_m + mi * 8u + frag_m);"
+            simd_body = self._emit_simdgroup_gemm_body(
+                mat_metal_t=mat_metal_t,
+                a_ptr=a_ptr,
+                b_ptr=b_ptr,
+                a_index_str=a_index_str,
+                b_index_str=b_index_str,
+                a_row_major=a_row_major,
+                b_row_major=b_row_major,
+                point_epilogue_code=point_epilogue_code,
+            )
+            if can_emit_mpp:
+                mpp_body = self._emit_mpp_gemm_body(
+                    mat_metal_t=mat_metal_t,
+                    a_ptr=a_ptr,
+                    b_ptr=b_ptr,
+                    a_base_str=a_base_str,
+                    b_base_str=b_base_str,
+                    a_st_m_str=a_st_m_str,
+                    a_st_k_str=a_st_k_str,
+                    b_st_k_str=b_st_k_str,
+                    b_st_n_str=b_st_n_str,
+                    ta=ta,
+                    tb=tb,
+                    point_epilogue_code=point_epilogue_code,
                 )
-                code.writeline("if (global_row >= M) {")
-                with code.indent():
-                    code.writeline("continue;")
-                code.writeline("}")
-                code.writeline(f"for (int ni = 0; ni < {tn}; ++ni) {{")
-                with code.indent():
-                    code.writeline("for (int elem = 0; elem < 2; ++elem) {")
+                if mpp_statically_fits:
+                    code.writeline("#if C10_METAL_HAS_MPP")
+                    code.splice(mpp_body)
+                    code.writeline("#else")
+                    code.splice(simd_body)
+                    code.writeline("#endif")
+                else:
+                    code.writeline("#if C10_METAL_HAS_MPP")
+                    code.writeline(f"const long mpp_a_st_m = {a_st_m_str};")
+                    code.writeline(f"const long mpp_a_st_k = {a_st_k_str};")
+                    code.writeline(f"const long mpp_b_st_k = {b_st_k_str};")
+                    code.writeline(f"const long mpp_b_st_n = {b_st_n_str};")
+                    code.writeline(
+                        f"const long mpp_tile_rows = metal::min(static_cast<long>({bm}), M - static_cast<long>(block_m));"
+                    )
+                    code.writeline(
+                        f"const long mpp_tile_cols = metal::min(static_cast<long>({bn}), N - static_cast<long>(block_n));"
+                    )
+                    code.writeline("const bool mpp_fits =")
                     with code.indent():
                         code.writeline(
-                            "long global_col = static_cast<long>(block_n + warp_n + ni * 8u + frag_n + elem);"
+                            f"M >= 0 && N >= 0 && K >= 0 && "
+                            f"M <= {_INT32_MAX}L && N <= {_INT32_MAX}L && K <= {_INT32_MAX}L &&"
                         )
-                        code.writeline("if (global_col < N) {")
-                        with code.indent():
-                            code.writeline(
-                                "float acc_val = acc[mi][ni].thread_elements()[elem];"
-                            )
-                            if self.alpha != 1:
-                                alpha_str = value_to_metal(float(self.alpha))
-                                code.writeline(
-                                    f"acc_val = acc_val * static_cast<float>({alpha_str});"
-                                )
-                            if self.has_bias and self.beta != 0:
-                                code.writeline(
-                                    f"float bias_val = static_cast<float>({bias_ptr}[{bias_index_str}]);"
-                                )
-                                if self.beta == 1:
-                                    code.writeline("acc_val = acc_val + bias_val;")
-                                else:
-                                    beta_str = value_to_metal(float(self.beta))
-                                    code.writeline(
-                                        f"acc_val = acc_val + static_cast<float>({beta_str}) * bias_val;"
-                                    )
-                            if keep_template_output:
-                                code.writeline(
-                                    f"{out_ptr}[{out_index_str}] = static_cast<{out_metal_t}>(acc_val);"
-                                )
-                            if epilogue_src:
-                                code.splice(epilogue_src)
-                        code.writeline("}")
+                        code.writeline(
+                            "mpp_a_st_m >= 0 && mpp_a_st_k >= 0 && "
+                            "mpp_b_st_k >= 0 && mpp_b_st_n >= 0 &&"
+                        )
+                        code.writeline(
+                            f"mpp_a_st_m <= {_INT32_MAX}L && mpp_a_st_k <= {_INT32_MAX}L && "
+                            f"mpp_b_st_k <= {_INT32_MAX}L && mpp_b_st_n <= {_INT32_MAX}L &&"
+                        )
+                        code.writeline(
+                            "(mpp_tile_rows <= 0 || K == 0 || "
+                            "static_cast<unsigned long>(mpp_tile_rows - 1) * static_cast<unsigned long>(mpp_a_st_m) + "
+                            "static_cast<unsigned long>(K - 1) * static_cast<unsigned long>(mpp_a_st_k) "
+                            f"<= {_INT32_MAX}UL) &&"
+                        )
+                        code.writeline(
+                            "(mpp_tile_cols <= 0 || K == 0 || "
+                            "static_cast<unsigned long>(K - 1) * static_cast<unsigned long>(mpp_b_st_k) + "
+                            "static_cast<unsigned long>(mpp_tile_cols - 1) * static_cast<unsigned long>(mpp_b_st_n) "
+                            f"<= {_INT32_MAX}UL);"
+                        )
+                    code.writeline("if (mpp_fits) {")
+                    with code.indent():
+                        code.splice(mpp_body)
+                        code.writeline("return;")
                     code.writeline("}")
-                code.writeline("}")
-            code.writeline("}")
+                    code.writeline("#endif")
+                    code.splice(simd_body)
+            else:
+                code.splice(simd_body)
         code.writeline("}")
         return code.getvalue()
 
@@ -1059,7 +1392,7 @@ class MetalTemplateKernel(MetalKernel):
             body_lines = [
                 line + "\n"
                 for line in metal_src.splitlines()
-                if not line.strip().startswith("#include")
+                if not line.strip().startswith("#include <c10/metal/")
             ]
             embedded = _embed_headers(
                 [*[h + "\n" for h in headers], *body_lines],

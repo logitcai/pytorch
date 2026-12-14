@@ -92,6 +92,7 @@ from .utils import (
     device_need_guard,
     fx_node_crosses_devices,
     get_current_backend,
+    get_device_dram_gbps,
     get_device_tflops,
     get_dtype_size,
     get_gpu_dram_gbps,
@@ -3982,6 +3983,14 @@ class BaseSchedulerNode:
         dtype = buf.node.maybe_get_dtype()
         if dtype is None:
             return 0
+        if get_device_type(layout) == "mps":
+            gpu_memory_bandwidth = get_device_dram_gbps("mps") or 0.0
+            if gpu_memory_bandwidth <= 0:
+                return 0
+            counted_bytes = self.get_read_write_buffers_sizes()
+            if counted_bytes is None:
+                return 0
+            return (counted_bytes / gpu_memory_bandwidth) / 1e6
         try:
             gpu_memory_bandwidth = get_gpu_dram_gbps()
             gpu_flops = get_device_tflops(dtype) * 10**12
@@ -8211,6 +8220,12 @@ class Scheduler:
                         node.node.finalize_as_triton_caller(min_node_unfused)
                     continue
 
+                from torch._inductor.codegen.metal_template import MetalTemplateCaller
+
+                if isinstance(min_node_unfused, MetalTemplateCaller):
+                    node.node.finalize_as_metal_caller(min_node_unfused)
+                    continue
+
                 # aten won, so widen its coverage across the dynamic dim.
                 # Unlike the select_algorithm sites this runs after finalize(),
                 # so it already sees decided layouts. Not on the conflict
@@ -8369,6 +8384,8 @@ class Scheduler:
         standalone = PyCodeCache.load(
             self.generate_kernel_code_from_nodes(nodes, benchmark_kernel=True)
         )
+        if not hasattr(standalone, "triton_"):
+            return bool(getattr(standalone, "asserts_need_real_inputs", False))
         return bool(standalone.triton_.inductor_meta.get("asserts_need_real_inputs"))
 
     def _reduction_epilogue_asserts_need_real_inputs(
@@ -8749,13 +8766,21 @@ class Scheduler:
                             ms_fused_choice
                         )
 
+            from torch._inductor.codegen.metal_template import MetalTemplateCaller
             from torch._inductor.codegen.nv_universal_gemm import NVUniversalGemmCaller
 
             benchmark_template_fusion = (
                 config.benchmark_template_fusion and not needs_real_inputs
             )
             num_fusible_callers = sum(
-                isinstance(c, (TritonTemplateCallerBase, NVUniversalGemmCaller))
+                isinstance(
+                    c,
+                    (
+                        TritonTemplateCallerBase,
+                        NVUniversalGemmCaller,
+                        MetalTemplateCaller,
+                    ),
+                )
                 for c in multi_node.choices
             )
             # Track if the choice timings can be retrieved async after compilation
@@ -8843,21 +8868,22 @@ class Scheduler:
                     choice, torch._inductor.ir.TritonTemplateCallerBase
                 )
                 is_nvgemm = isinstance(choice, NVUniversalGemmCaller)
+                is_metal = isinstance(choice, MetalTemplateCaller)
 
-                if not is_triton and not is_nvgemm:
+                if not is_triton and not is_nvgemm and not is_metal:
                     continue
 
                 if not choice_fits_reduction_epilogue(choice):
                     continue
 
                 # pyrefly: ignore [missing-attribute]
-                if is_nvgemm and not choice.supports_epilogue_fusion:
+                if (is_nvgemm or is_metal) and not choice.supports_epilogue_fusion:
                     continue
 
-                # NVGEMM doesn't support producer fusion. Skip NVGEMM choices in
-                # the producer direction (consumer_fusion is False when node1 is
-                # the pointwise producer, node2 is the template).
-                if is_nvgemm and not consumer_fusion:
+                # NVGEMM and Metal templates don't support producer fusion.
+                # Skip them in the producer direction (consumer_fusion is False
+                # when node1 is the pointwise producer, node2 is the template).
+                if (is_nvgemm or is_metal) and not consumer_fusion:
                     continue
 
                 if is_triton and not choice_supports_fusion(choice):
@@ -8887,6 +8913,11 @@ class Scheduler:
                     elif is_nvgemm:
                         # pyrefly: ignore [missing-attribute]
                         with multi_node.swap_as_nvgemm_caller(choice):
+                            future_choices.append(
+                                (choice, *self.compile_kernel(node_list_fused))
+                            )
+                    elif is_metal:
+                        with multi_node.swap_as_metal_caller(choice):
                             future_choices.append(
                                 (choice, *self.compile_kernel(node_list_fused))
                             )
@@ -8955,13 +8986,15 @@ class Scheduler:
 
                     if benchmark_template_fusion:
                         is_nvgemm_choice = isinstance(choice, NVUniversalGemmCaller)
-                        swap_ctx = (
+                        is_metal_choice = isinstance(choice, MetalTemplateCaller)
+                        if is_nvgemm_choice:
                             # pyrefly: ignore [missing-attribute]
-                            multi_node.swap_as_nvgemm_caller(choice)
-                            if is_nvgemm_choice
+                            swap_ctx = multi_node.swap_as_nvgemm_caller(choice)
+                        elif is_metal_choice:
+                            swap_ctx = multi_node.swap_as_metal_caller(choice)
+                        else:
                             # pyrefly: ignore [missing-attribute, bad-argument-type]
-                            else multi_node.swap_as_triton_caller(choice)
-                        )
+                            swap_ctx = multi_node.swap_as_triton_caller(choice)
                         with swap_ctx:
                             ms_fused, path = self.benchmark_codegened_module(
                                 mod_fused,
@@ -8979,9 +9012,10 @@ class Scheduler:
                         )
 
                         is_nvgemm_choice = isinstance(choice, NVUniversalGemmCaller)
-                        if is_nvgemm_choice and fusible_choice:
-                            # NVGEMM register allocations are fixed by cutlass.operators;
-                            # Triton's n_regs/n_spills heuristic doesn't apply.
+                        is_metal_choice = isinstance(choice, MetalTemplateCaller)
+                        if (is_nvgemm_choice or is_metal_choice) and fusible_choice:
+                            # NVGEMM/Metal register allocations are fixed by their
+                            # backends; Triton's n_regs/n_spills heuristic doesn't apply.
                             ms_fused_choice = choice
                             break
                         elif res and fusible_choice:
@@ -9020,9 +9054,12 @@ class Scheduler:
                     not benchmark_template_fusion or min_ms_fused * pref < ms1 + ms2
                 ) and ms_fused_choice is not None:
                     is_nvgemm = isinstance(ms_fused_choice, NVUniversalGemmCaller)
+                    is_metal = isinstance(ms_fused_choice, MetalTemplateCaller)
                     if is_nvgemm:
                         # pyrefly: ignore [missing-attribute]
                         multi_node.finalize_as_nvgemm_caller(ms_fused_choice)
+                    elif is_metal:
+                        multi_node.finalize_as_metal_caller(ms_fused_choice)
                     elif config.multi_kernel_hints:
                         hint_override_best_fusion_choice[None] = ms_fused_choice
                         # pyrefly: ignore [missing-attribute]

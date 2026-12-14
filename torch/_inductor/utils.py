@@ -4323,6 +4323,10 @@ def _get_device_dram_gbps(device: torch.device) -> float | None:
 
         return get_dram_gbps(device.index)
 
+    if device.type == "mps" and torch.backends.mps.is_available():
+        cores = max(int(torch.backends.mps.get_core_count()), 8)
+        return 12.0 * cores
+
     log.warning(
         "No DRAM bandwidth estimate available for %s (reported key: %s); "
         "returning None",

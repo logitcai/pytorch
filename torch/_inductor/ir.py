@@ -7302,6 +7302,7 @@ class TritonTemplateCallerBase(ChoiceCaller):
 
 
 _NVUniversalGemmCallerClass: type | None = None
+_MetalTemplateCallerClass: type | None = None
 
 
 def _is_output_plannable_nvgemm_choice(choice: ChoiceCaller) -> bool:
@@ -7314,6 +7315,18 @@ def _is_output_plannable_nvgemm_choice(choice: ChoiceCaller) -> bool:
         except ImportError:
             return False
     return isinstance(choice, _NVUniversalGemmCallerClass)
+
+
+def _is_output_plannable_metal_choice(choice: ChoiceCaller) -> bool:
+    global _MetalTemplateCallerClass
+    if _MetalTemplateCallerClass is None:
+        try:
+            from torch._inductor.codegen.metal_template import MetalTemplateCaller
+
+            _MetalTemplateCallerClass = MetalTemplateCaller
+        except ImportError:
+            return False
+    return isinstance(choice, _MetalTemplateCallerClass)
 
 
 class MultiTemplateBuffer(TritonTemplateBuffer):
@@ -7348,6 +7361,7 @@ class MultiTemplateBuffer(TritonTemplateBuffer):
         self._output_plannable = all(
             isinstance(choice, TritonTemplateCallerBase)
             or _is_output_plannable_nvgemm_choice(choice)
+            or _is_output_plannable_metal_choice(choice)
             or (
                 isinstance(choice, torch._inductor.select_algorithm.ExternKernelCaller)
                 and choice.has_out_variant
@@ -7451,6 +7465,41 @@ class MultiTemplateBuffer(TritonTemplateBuffer):
             raise AssertionError("Expected self.get_stride() == caller.layout.stride")
         self.make_kernel_render = caller.get_make_kernel_render()
         self._render_kind = "nvgemm"
+        self._render_caller = caller
+
+    @contextlib.contextmanager
+    def swap_as_metal_caller(self, caller: ChoiceCaller) -> Iterator[None]:
+        from torch._inductor.codegen.metal_template import MetalTemplateCaller
+
+        if not isinstance(caller, MetalTemplateCaller):
+            raise AssertionError(f"expected MetalTemplateCaller, got {type(caller)}")
+        if self.layout != caller.layout:
+            raise AssertionError("Expected self.layout == caller.layout")
+
+        render = self.make_kernel_render
+        prev_kind = self._render_kind
+        prev_caller = self._render_caller
+        self.make_kernel_render = caller.get_make_kernel_render()
+        self._render_kind = "metal"
+        self._render_caller = caller
+        try:
+            yield
+        finally:
+            self.make_kernel_render = render
+            self._render_kind = prev_kind
+            self._render_caller = prev_caller
+
+    def finalize_as_metal_caller(self, caller: ChoiceCaller) -> None:
+        from torch._inductor.codegen.metal_template import MetalTemplateCaller
+
+        if not isinstance(caller, MetalTemplateCaller):
+            raise AssertionError(f"expected MetalTemplateCaller, got {type(caller)}")
+        if self.get_size() != caller.layout.size:
+            raise AssertionError("Expected self.get_size() == caller.layout.size")
+        if self.get_stride() != caller.layout.stride:
+            raise AssertionError("Expected self.get_stride() == caller.layout.stride")
+        self.make_kernel_render = caller.get_make_kernel_render()
+        self._render_kind = "metal"
         self._render_caller = caller
 
     def get_min_choice(

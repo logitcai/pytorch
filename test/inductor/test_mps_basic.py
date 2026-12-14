@@ -895,6 +895,12 @@ class MPSBasicTests(TestCase):
                 slice_choices, slice_layout, [a_slice_buf, b_slice_buf]
             )
             self.assertEqual(len(slice_choices), 3)
+            self.assertNotIn(
+                "mpp::tensor_ops::matmul2d", slice_choices[1]._preview_src or ""
+            )
+            self.assertIn(
+                "simdgroup_matrix<float, 8, 8>", slice_choices[1]._preview_src or ""
+            )
             out_slice = torch.empty(21, 19, device="mps", dtype=torch.float32)
             slice_choices[1].to_callable()(a_wide, b_tall, out=out_slice)
             torch.mps.synchronize()
@@ -926,12 +932,16 @@ class MPSBasicTests(TestCase):
             self.assertEqual(bad_caller.benchmark(a, b, out=bad_out), float("inf"))
 
     @contextlib.contextmanager
-    def _lower_mm_to_metal_template(self, *, has_bias=False):
+    def _lower_mm_to_metal_template(self, *, has_bias=False, require_stride1=True):
         from torch._inductor.codegen.metal_template import MetalMMTemplate
 
+        def prep_input(t):
+            realized = ir.ExternKernel.realize_input(t)
+            return ir.ExternKernel.require_stride1(realized) if require_stride1 else realized
+
         def mm_lowering(a, b):
-            a = ir.ExternKernel.require_stride1(ir.ExternKernel.realize_input(a))
-            b = ir.ExternKernel.require_stride1(ir.ExternKernel.realize_input(b))
+            a = prep_input(a)
+            b = prep_input(b)
             m_dim, _ = a.get_size()
             _, n_dim = b.get_size()
             layout = ir.FixedLayout(
@@ -942,9 +952,9 @@ class MPSBasicTests(TestCase):
             return choices[0].output_node()
 
         def addmm_lowering(bias, a, b, *, beta=1, alpha=1):
-            bias = ir.ExternKernel.require_stride1(ir.ExternKernel.realize_input(bias))
-            a = ir.ExternKernel.require_stride1(ir.ExternKernel.realize_input(a))
-            b = ir.ExternKernel.require_stride1(ir.ExternKernel.realize_input(b))
+            bias = prep_input(bias)
+            a = prep_input(a)
+            b = prep_input(b)
             m_dim, _ = a.get_size()
             _, n_dim = b.get_size()
             layout = ir.FixedLayout(
@@ -1383,6 +1393,9 @@ class MPSBasicTests(TestCase):
                 self.assertEqual(
                     code.count("async_compile.metal("), expected_metal_kernels
                 )
+                self.assertIn("#if C10_METAL_HAS_MPP", code)
+                self.assertIn("mpp::tensor_ops::matmul2d", code)
+                self.assertIn("#else", code)
                 self.assertIn("simdgroup_matrix<float, 8, 8>", code)
                 frag_t = {
                     torch.float32: "float",
@@ -1534,6 +1547,71 @@ class MPSBasicTests(TestCase):
             )
         self.assertEqual(act_btf, torch.mm(x32, w32).relu(), rtol=1e-4, atol=1e-4)
         self.assertEqual(code_btf.count("async_compile.metal("), 1)
+
+        # 4. Non-unit-stride 2D views exercise the simdgroup_matrix fallback path
+        a_strided = torch.randn(32, 64, device=self.device, dtype=torch.float16)[:, ::2]
+        b_strided = torch.randn(64, 64, device=self.device, dtype=torch.float16)[::2, :]
+        run_case(
+            lambda a, b: torch.mm(a, b).relu(),
+            (a_strided, b_strided),
+            backend_mode=None,
+            tol=tol_for(torch.float16),
+            dtype=torch.float16,
+        )
+        torch._dynamo.reset()
+        with self._lower_mm_to_metal_template(require_stride1=False):
+            act_simd, (code_simd,) = run_and_get_code(
+                torch.compile(lambda a, b: torch.mm(a, b).relu()),
+                a_strided,
+                b_strided,
+            )
+        self.assertEqual(
+            act_simd,
+            torch.mm(a_strided, b_strided).relu(),
+            **tol_for(torch.float16),
+        )
+        self.assertEqual(code_simd.count("async_compile.metal("), 1)
+        self.assertNotIn("mpp::tensor_ops::matmul2d", code_simd)
+        self.assertIn("simdgroup_matrix<half, 8, 8>", code_simd)
+
+        # 5. Default MultiTemplateBuffer max-autotune selects fused MetalMMTemplate on FFN shapes
+        ffn_x = torch.randn(128, 2048, device=self.device, dtype=torch.float16)
+        ffn_w = torch.randn(2048, 8192, device=self.device, dtype=torch.float16)
+        ffn_bias = torch.randn(8192, device=self.device, dtype=torch.float16)
+        for fn_ffn, args_ffn in [
+            (lambda a, b: torch.mm(a, b).relu(), (ffn_x, ffn_w)),
+            (
+                lambda bi, a, b: F.gelu(torch.addmm(bi, a, b), approximate="tanh"),
+                (ffn_bias, ffn_x, ffn_w),
+            ),
+        ]:
+            torch._dynamo.reset()
+            with inductor_config.patch(force_disable_caches=True):
+                act_ffn, (code_ffn,) = run_and_get_code(
+                    torch.compile(fn_ffn, mode="max-autotune"), *args_ffn
+                )
+            self.assertEqual(act_ffn, fn_ffn(*args_ffn), **tol_for(torch.float16))
+            self.assertEqual(code_ffn.count("async_compile.metal("), 1)
+            self.assertNotIn("extern_kernels.mm", code_ffn)
+            self.assertNotIn("extern_kernels.addmm", code_ffn)
+            self.assertIn("mpp::tensor_ops::matmul2d", code_ffn)
+
+        # 6. benchmark_template_fusion=True under default max_autotune_gemm_backends
+        torch._dynamo.reset()
+        with inductor_config.patch(
+            force_disable_caches=True,
+            benchmark_template_fusion=True,
+        ):
+            act_btf_def, (code_btf_def,) = run_and_get_code(
+                torch.compile(lambda a, b: torch.mm(a, b).relu(), mode="max-autotune"),
+                ffn_x,
+                ffn_w,
+            )
+        self.assertEqual(
+            act_btf_def, torch.mm(ffn_x, ffn_w).relu(), **tol_for(torch.float16)
+        )
+        self.assertEqual(code_btf_def.count("async_compile.metal("), 1)
+        self.assertNotIn("extern_kernels.mm", code_btf_def)
 
 
 

@@ -21,7 +21,7 @@ from torch.utils._sympy.printers import CppPrinter, ExprPrinter as ExprPrinter_
 from torch.utils._sympy.value_ranges import ValueRanges
 
 from .. import config
-from ..codecache import code_hash, get_path
+from ..codecache import code_hash, get_path, PyCodeCache
 from ..scheduler import WhyNoFuse
 from ..utils import ceildiv, get_bounds_index_expr, get_kernel_metadata, Placeholder
 from ..virtualized import ops, OpsWrapper, V
@@ -34,7 +34,7 @@ from .common import (
     PythonPrinter,
 )
 from .cpp_wrapper_gpu import cpp_string_literal
-from .simd import IterationRangesEntry, SIMDKernel, SIMDScheduling
+from .simd import CantSplit, IterationRangesEntry, SIMDKernel, SIMDScheduling
 
 
 if TYPE_CHECKING:
@@ -1515,9 +1515,9 @@ class MetalScheduling(SIMDScheduling):
         only_gen_src_code: bool = False,
         hint_override: int | None = None,
     ) -> str | None:
-        from .metal_template import MetalTemplateBuffer
+        from .metal_template import is_metal_template_buffer
 
-        if isinstance(template_node.node, MetalTemplateBuffer):
+        if is_metal_template_buffer(template_node.node):
             if prologue_nodes:
                 raise NotImplementedError(
                     "Prologue fusion is not supported in MetalTemplateKernel"
@@ -1526,6 +1526,10 @@ class MetalScheduling(SIMDScheduling):
             if rnumel != 1:
                 raise AssertionError(f"expected rnumel == 1, got {rnumel}")
             tbuf = template_node.node
+            if tbuf.make_kernel_render is None:
+                raise AssertionError(
+                    "Metal template buffer is missing make_kernel_render"
+                )
             if epilogue_nodes and self.scheduler is not None:
                 fused_names = OrderedSet(
                     n.get_name()
@@ -1591,6 +1595,306 @@ class MetalScheduling(SIMDScheduling):
             hint_override=hint_override,
         )
 
+    def _render_benchmark_module(
+        self,
+        kernel: MetalKernel,
+        src_code: str,
+        *,
+        is_template: bool,
+        hint_override: int | None = None,
+    ) -> str:
+        tensor_names = [
+            arg
+            for arg in (
+                *kernel.args.output_buffers.keys(),
+                *kernel.args.input_buffers.keys(),
+            )
+            if arg not in kernel.removed_buffers
+        ]
+        sizevar_exprs: list[sympy.Expr] = list(kernel.args.sizevars.keys())
+        if not is_template:
+            for tree in kernel.range_trees:
+                if isinstance(tree.numel, (sympy.Integer, int)):
+                    continue
+                if not tree.is_reduction or kernel.inside_reduction:
+                    sizevar_exprs.append(tree.numel)
+
+        code = IndentedBuffer()
+        code.writeline("import torch")
+        code.writeline("from torch._dynamo.testing import rand_strided")
+        code.writeline(
+            "from torch._inductor.runtime.runtime_utils import compile_mps_shader"
+        )
+        code.writeline("")
+        code.writeline(f"mps_lib = {src_code.strip()}")
+        if "error" in kernel.headers:
+            code.writeline("asserts_need_real_inputs = True")
+        code.writeline("")
+        code.writeline("def get_args():")
+        with code.indent():
+            code.writeline("args = []")
+            for outer in tensor_names:
+                buf = V.graph.try_get_buffer(outer)
+                if buf is not None:
+                    size = tuple(
+                        int(
+                            V.graph.sizevars.optimization_hint_with_override(
+                                s, hint_override=hint_override
+                            )
+                        )
+                        for s in buf.get_size()
+                    )
+                    stride = tuple(
+                        int(
+                            V.graph.sizevars.optimization_hint_with_override(
+                                s, hint_override=hint_override
+                            )
+                        )
+                        for s in buf.get_stride()
+                    )
+                    dev = buf.get_device()
+                    dev_str = str(dev) if dev is not None else "mps"
+                    dtype = buf.get_dtype()
+                elif outer in V.graph.constants:
+                    const_tensor = V.graph.constants[outer]
+                    size = tuple(int(s) for s in const_tensor.size())
+                    stride = tuple(int(s) for s in const_tensor.stride())
+                    dev_str = str(const_tensor.device)
+                    dtype = const_tensor.dtype
+                else:
+                    raise CantSplit(
+                        "Metal benchmark", f"missing buffer/constant {outer}"
+                    )
+
+                if dtype == torch.float64 and dev_str != "cpu":
+                    code.writeline("args.append(1.0)")
+                else:
+                    code.writeline(
+                        f"args.append(rand_strided({size}, {stride}, device={dev_str!r}, dtype={dtype}))"
+                    )
+            for expr in sizevar_exprs:
+                hint_val = int(
+                    V.graph.sizevars.optimization_hint_with_override(
+                        expr, hint_override=hint_override
+                    )
+                )
+                code.writeline(f"args.append({hint_val})")
+            code.writeline("return args")
+        code.writeline("")
+        code.writeline("def call(args):")
+        with code.indent():
+            if is_template:
+                m_size, n_size = kernel.output_node.get_size()  # type: ignore[attr-defined]
+                m_hint = int(
+                    V.graph.sizevars.optimization_hint_with_override(
+                        m_size, hint_override=hint_override
+                    )
+                )
+                n_hint = int(
+                    V.graph.sizevars.optimization_hint_with_override(
+                        n_size, hint_override=hint_override
+                    )
+                )
+                threads_per_group = kernel.num_sg * 32  # type: ignore[attr-defined]
+                threads = [
+                    ceildiv(n_hint, kernel.bn) * threads_per_group,  # type: ignore[attr-defined]
+                    ceildiv(m_hint, kernel.bm),  # type: ignore[attr-defined]
+                    1,
+                ]
+                group_size = [threads_per_group, 1, 1]
+                code.writeline(
+                    f"mps_lib.generated_kernel(*args, threads={threads}, group_size={group_size})"
+                )
+            else:
+                num_tensors = len(tensor_names)
+                has_error = "error" in kernel.headers
+                packed = (
+                    num_tensors + len(sizevar_exprs) + has_error
+                    > kernel.max_buffer_args
+                )
+                active = kernel.active_range_trees()
+                threads: list[int] | None = None
+                if len(active) > 0:
+                    strided = kernel.grid_stride_prefixes()
+                    threads = [
+                        int(
+                            V.graph.sizevars.optimization_hint_with_override(
+                                Min(v.numel, kernel.max_threadgroup_size)  # type: ignore[misc]
+                                if v.is_reduction
+                                else Min(v.numel, kernel.grid_stride)  # type: ignore[misc]
+                                if v.prefix in strided
+                                else v.numel,
+                                hint_override=hint_override,
+                            )
+                        )
+                        for v in active
+                    ]
+                group_size: list[int] | None = None
+                if kernel.inside_reduction and kernel.max_threadgroup_size > 1:
+                    group_size = [
+                        int(
+                            V.graph.sizevars.optimization_hint_with_override(
+                                Min(v.numel, kernel.max_threadgroup_size)  # type: ignore[misc]
+                                if v.is_reduction
+                                else 1,
+                                hint_override=hint_override,
+                            )
+                        )
+                        for v in active
+                    ]
+                call_parts: list[str] = []
+                if packed:
+                    if num_tensors > 0:
+                        call_parts.append(f"list(args[:{num_tensors}])")
+                    if sizevar_exprs:
+                        call_parts.append(f"list(args[{num_tensors}:])")
+                    pos_count = len(call_parts)
+                else:
+                    call_parts.append("*args")
+                    pos_count = num_tensors + len(sizevar_exprs)
+                if has_error:
+                    call_parts.append(f"error_buf_idx={pos_count}")
+                if threads is not None:
+                    call_parts.append(f"threads={threads}")
+                if group_size is not None:
+                    call_parts.append(f"group_size={group_size}")
+                code.writeline(f"mps_lib.generated_kernel({', '.join(call_parts)})")
+        return code.getvalue()
+
+    def generate_kernel_code_from_nodes(
+        self,
+        nodes: Sequence[Any],
+        benchmark_kernel: bool = False,
+        hint_override: int | None = None,
+        coalesce_analysis: Any = None,
+    ) -> str:
+        from .metal_template import is_metal_template_buffer
+
+        is_template = any(n.is_template() for n in nodes)
+        if is_template:
+            prologue, template_node, epilogue = nodes[0].get_prologue_template_epilogue(
+                list(nodes)
+            )
+            if prologue or not is_metal_template_buffer(template_node.node):
+                raise CantSplit("Metal template", "unsupported template fusion")
+            _, (_numel, rnumel) = template_node.group
+            if rnumel != 1:
+                raise CantSplit("Metal template", f"expected rnumel == 1, got {rnumel}")
+            tbuf = template_node.node
+            if tbuf.make_kernel_render is None:
+                raise AssertionError(
+                    "Metal template buffer is missing make_kernel_render"
+                )
+            if epilogue and self.scheduler is not None:
+                fused_names = OrderedSet(
+                    n.get_name()
+                    for node in [template_node, *epilogue]
+                    for n in node.get_nodes()
+                )
+                flag_template_buffer_has_other_users = (
+                    not self.scheduler.can_buffer_be_removed_through_fusion(
+                        tbuf.get_name(), fused_names
+                    )
+                )
+            else:
+                flag_template_buffer_has_other_users = False
+
+            with config.patch("benchmark_kernel", benchmark_kernel):
+                try:
+                    kernel, render = tbuf.make_kernel_render(
+                        tbuf,
+                        flag_template_buffer_has_other_users=flag_template_buffer_has_other_users,
+                        epilogue_nodes=epilogue,
+                        hint_override=hint_override,
+                    )
+                    src_code = kernel.codegen_template_body(
+                        self,
+                        template_node,
+                        epilogue,
+                        {},
+                        {},
+                        None,
+                        render,
+                        flag_template_buffer_has_other_users=flag_template_buffer_has_other_users,
+                    )
+                except (NotImplementedError, RuntimeError, ValueError) as exc:
+                    raise CantSplit("Metal template epilogue", str(exc)) from exc
+        else:
+            features = self._kernel_features_from_nodes(nodes, coalesce_analysis)
+            if (
+                features.coalesce_analysis is None
+                and config.triton.coalesce_tiling_analysis
+                and features.indexing_node_schedule is features.node_schedule
+            ):
+                from ..tiling_utils import analyze_memory_coalescing_for_nodes
+
+                features.coalesce_analysis = analyze_memory_coalescing_for_nodes(nodes)
+            node_schedule = features.indexing_node_schedule
+            tiling, tiling_scores = self.get_tiling_and_scores(
+                features.node_schedule,
+                features.numel,
+                features.reduction_numel,
+                features.coalesce_analysis,
+            )
+            kernel_kwargs: dict[str, Any] = {}
+            if features.indexing_node_schedule is not features.node_schedule:
+                kernel_kwargs["override_cooperative_reduction"] = False
+            kernel = self.kernel_type(
+                tiling,
+                features=features,
+                tiling_scores=tiling_scores,
+                **kernel_kwargs,
+            )
+            self.codegen_node_schedule_with_kernel(node_schedule, kernel)
+            config_patches = self._collect_config_patches(node_schedule)
+            config_patches["benchmark_kernel"] = benchmark_kernel
+            with config.patch(**config_patches), V.set_kernel_handler(kernel):
+                src_code = kernel.codegen_kernel()
+
+        if not benchmark_kernel:
+            return src_code
+
+        return self._render_benchmark_module(
+            kernel,
+            src_code,
+            is_template=is_template,
+            hint_override=hint_override,
+        )
+
+    def benchmark_fused_nodes(
+        self, nodes: Sequence[BaseSchedulerNode]
+    ) -> tuple[float, str]:
+        src_code = self.generate_kernel_code_from_nodes(nodes, benchmark_kernel=True)
+        mod = PyCodeCache.load(src_code)
+        return self.benchmark_codegened_module(mod)
+
+    def benchmark_codegened_module(
+        self, module: Any, *args: Any, **kwargs: Any
+    ) -> tuple[float, str]:
+        from torch._dynamo.utils import preserve_rng_state
+
+        from ..runtime.benchmarking import benchmarker
+
+        mod_file = getattr(module, "__file__", None) or ""
+        with preserve_rng_state():
+            try:
+                call_args = module.get_args()
+                call = module.call
+                call(call_args)
+            except Exception:
+                log.debug("Metal fused kernel compilation failed", exc_info=True)
+                return float("inf"), mod_file
+
+            try:
+                ms = float(
+                    benchmarker.benchmark(lambda: call(call_args), (), {}, device="mps")
+                )
+            except Exception:
+                log.debug("Metal fused kernel benchmark failed", exc_info=True)
+                return float("inf"), mod_file
+
+            return ms, mod_file
+
     def define_kernel(
         self, src_code: str, node_schedule: list[SchedulerNode], kernel: SIMDKernel
     ) -> str:
@@ -1644,10 +1948,10 @@ class MetalScheduling(SIMDScheduling):
         end = src_code.rindex("''')")
         metal_src = src_code[start:end]
 
-        # Strip #include lines and rename the kernel function
+        # Strip <c10/metal/...> #include lines (hoisted by compile_mps_shaders) and rename the kernel
         body_lines = []
         for line in metal_src.split("\n"):
-            if line.strip().startswith("#include"):
+            if line.strip().startswith("#include <c10/metal/"):
                 continue
             body_lines.append(line.replace("generated_kernel", fn_name))
 
