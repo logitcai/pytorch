@@ -925,6 +925,323 @@ class MPSBasicTests(TestCase):
             bad_out = torch.empty(32, 32, device="mps", dtype=torch.float32)
             self.assertEqual(bad_caller.benchmark(a, b, out=bad_out), float("inf"))
 
+    @contextlib.contextmanager
+    def _lower_mm_to_metal_template(self, *, has_bias=False):
+        from torch._inductor.codegen.metal_template import MetalMMTemplate
+
+        def mm_lowering(a, b):
+            a = ir.ExternKernel.require_stride1(ir.ExternKernel.realize_input(a))
+            b = ir.ExternKernel.require_stride1(ir.ExternKernel.realize_input(b))
+            m_dim, _ = a.get_size()
+            _, n_dim = b.get_size()
+            layout = ir.FixedLayout(
+                a.get_device(), a.get_dtype(), [m_dim, n_dim], [n_dim, 1]
+            )
+            choices = []
+            MetalMMTemplate.add_choices(choices, layout, [a, b], has_bias=False)
+            return choices[0].output_node()
+
+        def addmm_lowering(bias, a, b, *, beta=1, alpha=1):
+            bias = ir.ExternKernel.require_stride1(ir.ExternKernel.realize_input(bias))
+            a = ir.ExternKernel.require_stride1(ir.ExternKernel.realize_input(a))
+            b = ir.ExternKernel.require_stride1(ir.ExternKernel.realize_input(b))
+            m_dim, _ = a.get_size()
+            _, n_dim = b.get_size()
+            layout = ir.FixedLayout(
+                a.get_device(), a.get_dtype(), [m_dim, n_dim], [n_dim, 1]
+            )
+            choices = []
+            MetalMMTemplate.add_choices(
+                choices,
+                layout,
+                [bias, a, b],
+                alpha=alpha,
+                beta=beta,
+                has_bias=True,
+            )
+            return choices[0].output_node()
+
+        overrides = {torch.ops.aten.mm.default: (mm_lowering, False, None, False)}
+        if has_bias:
+            overrides[torch.ops.aten.addmm.default] = (
+                addmm_lowering,
+                False,
+                None,
+                False,
+            )
+        with (
+            inductor_config.patch(force_disable_caches=True),
+            patch_lowering(overrides),
+        ):
+            yield
+
+    def test_metal_template_epilogue(self):
+        from torch._inductor.codegen.mps import MetalScheduling
+        from torch._inductor.debug import DebugContext
+        from torch._inductor.decomposition import select_decomp_table
+        from torch._inductor.graph import GraphLowering
+        from torch._inductor.scheduler import Scheduler
+        from torch.fx.experimental.proxy_tensor import make_fx
+
+        # 1. Unit tests for MetalScheduling.can_fuse
+        @contextlib.contextmanager
+        def make_sched(fn, *args, use_external=False):
+            gm = make_fx(fn, decomposition_table=select_decomp_table())(*args)
+            graph = GraphLowering(gm)
+            ctx = (
+                self._lower_add_to_external_template(allow_fusion=True)
+                if use_external
+                else self._lower_mm_to_metal_template()
+            )
+            with ctx, V.set_graph_handler(graph), V.set_debug_handler(DebugContext()):
+                graph.run(*args)
+                sched = Scheduler(graph.operations)
+                yield graph, sched, MetalScheduling(sched)
+
+        a_can = torch.randn(17, 32, device="mps", dtype=torch.float32)
+        b_can = torch.randn(32, 65, device="mps", dtype=torch.float32)
+
+        # 1a. MetalTemplateBuffer + pointwise is allowed
+        with make_sched(lambda a, b: torch.mm(a, b).relu(), a_can, b_can) as (
+            _,
+            sched_relu,
+            _,
+        ):
+            self.assertEqual(len(sched_relu.nodes), 1)
+            self.assertTrue(sched_relu.nodes[0].is_template())
+            self.assertEqual(len(list(sched_relu.nodes[0].get_nodes())), 2)
+
+        # 1b. MetalTemplateBuffer + reduction is rejected
+        with make_sched(lambda a, b: torch.mm(a, b).sum(dim=-1), a_can, b_can) as (
+            _,
+            sched_red,
+            mps_red,
+        ):
+            self.assertEqual(len(sched_red.nodes), 2)
+            self.assertFalse(mps_red.can_fuse(sched_red.nodes[0], sched_red.nodes[1]))
+            with inductor_config.patch(cpp_wrapper=True):
+                self.assertFalse(
+                    mps_red.can_fuse(sched_red.nodes[0], sched_red.nodes[1])
+                )
+
+        # 1c. MetalTemplateBuffer + transposed / non-matching read is rejected
+        with make_sched(
+            lambda a, b: (torch.mm(a, b).t() + 1.0).contiguous(), a_can, b_can
+        ) as (_, sched_t1, mps_t1):
+            self.assertEqual(len(sched_t1.nodes), 2)
+            self.assertFalse(mps_t1.can_fuse(sched_t1.nodes[0], sched_t1.nodes[1]))
+
+        # Square M == N with transposed read in x + x.t()
+        sq = torch.randn(32, 32, device="mps", dtype=torch.float32)
+
+        def sq_transpose_add(x):
+            m = torch.mm(x, x)
+            return m + m.t()
+
+        with make_sched(sq_transpose_add, sq) as (
+            _,
+            sched_sq_t,
+            mps_sq_t,
+        ):
+            self.assertEqual(len(sched_sq_t.nodes), 2)
+            self.assertFalse(
+                mps_sq_t.can_fuse(sched_sq_t.nodes[0], sched_sq_t.nodes[1])
+            )
+
+        # Windowed / roll mismatched index read
+        with make_sched(
+            lambda a, b: torch.mm(a, b).roll(1, dims=1), a_can, b_can
+        ) as (_, sched_roll, mps_roll):
+            self.assertEqual(len(sched_roll.nodes), 2)
+            self.assertFalse(
+                mps_roll.can_fuse(sched_roll.nodes[0], sched_roll.nodes[1])
+            )
+
+        # 1d. >30 buffer args is rejected, <=30 is allowed
+        def make_many_fn(num_extra):
+            def fn(a, b, *extras):
+                out = torch.mm(a, b)
+                for e in extras[:num_extra]:
+                    out = out + e
+                return out
+
+            return fn
+
+        extras_over = [
+            torch.randn(17, 65, device="mps", dtype=torch.float32)
+            for _ in range(MetalKernel.max_buffer_args - 3)
+        ]
+        # 28 extras + a + b + out = 31 > 30: must not fuse all into one kernel
+        with make_sched(
+            make_many_fn(len(extras_over)), a_can, b_can, *extras_over
+        ) as (_, sched_over, _):
+            self.assertGreater(len(sched_over.nodes), 1)
+
+        extras_ok = extras_over[: MetalKernel.max_buffer_args - 7]  # fits within 30
+        with make_sched(
+            make_many_fn(len(extras_ok)), a_can, b_can, *extras_ok
+        ) as (_, sched_ok, _):
+            self.assertEqual(len(sched_ok.nodes), 1)
+
+        # 1e. External template remains rejected by can_fuse
+        ext_a = torch.randn(17, 65, device="mps", dtype=torch.float32)
+        ext_b = torch.randn(17, 65, device="mps", dtype=torch.float32)
+        with make_sched(
+            lambda x, y: (x + y).relu(), ext_a, ext_b, use_external=True
+        ) as (_, sched_ext, mps_ext):
+            self.assertEqual(len(sched_ext.nodes), 2)
+            self.assertFalse(mps_ext.can_fuse(sched_ext.nodes[0], sched_ext.nodes[1]))
+
+        # 1f. node2.is_template() rejected
+        with make_sched(
+            lambda a, b: (torch.mm(a, b).relu(), torch.mm(a, b)), a_can, b_can
+        ) as (_, sched_two, mps_two):
+            tpl_nodes = [n for n in sched_two.nodes if n.is_template()]
+            self.assertTrue(len(tpl_nodes) >= 1)
+            if len(tpl_nodes) >= 2:
+                self.assertFalse(mps_two.can_fuse(tpl_nodes[0], tpl_nodes[1]))
+
+        # 2. End-to-end fused epilogue execution & MSL codegen verification
+        torch.manual_seed(0)
+        m, n, k = 17, 65, 33
+        for dtype, tol in [
+            (torch.float32, dict(rtol=1e-4, atol=1e-4)),
+            (torch.float16, dict(rtol=5e-3, atol=5e-3)),
+            (torch.bfloat16, dict(rtol=2e-2, atol=2e-2)),
+        ]:
+            a = torch.randn(m, k, device="mps", dtype=dtype)
+            b = torch.randn(k, n, device="mps", dtype=dtype)
+            res_t = torch.randn(m, n, device="mps", dtype=dtype)
+            scale_t = torch.randn(m, n, device="mps", dtype=dtype)
+            bias_1d = torch.randn(n, device="mps", dtype=dtype)
+
+            epilogues = [
+                ("relu", lambda x, y, r, s, bi: torch.mm(x, y).relu(), False),
+                (
+                    "gelu_exact",
+                    lambda x, y, r, s, bi: torch.nn.functional.gelu(
+                        torch.mm(x, y), approximate="none"
+                    ),
+                    True,
+                ),
+                (
+                    "gelu_tanh",
+                    lambda x, y, r, s, bi: torch.nn.functional.gelu(
+                        torch.mm(x, y), approximate="tanh"
+                    ),
+                    False,
+                ),
+                (
+                    "silu",
+                    lambda x, y, r, s, bi: torch.nn.functional.silu(torch.mm(x, y)),
+                    False,
+                ),
+                (
+                    "add_mul_chain",
+                    lambda x, y, r, s, bi: (
+                        torch.nn.functional.silu(torch.mm(x, y) + r) * s
+                    ),
+                    False,
+                ),
+                (
+                    "bias_2d_epilogue",
+                    lambda x, y, r, s, bi: torch.nn.functional.gelu(
+                        torch.mm(x, y) + bi, approximate="none"
+                    ),
+                    True,
+                ),
+            ]
+            for ep_name, fn, expects_special_math in epilogues:
+                with self._lower_mm_to_metal_template():
+                    actual, (code,) = run_and_get_code(
+                        torch.compile(fn), a, b, res_t, scale_t, bias_1d
+                    )
+                expected = fn(a, b, res_t, scale_t, bias_1d)
+                self.assertEqual(actual, expected, **tol, msg=f"{dtype} {ep_name}")
+                self.assertEqual(code.count("async_compile.metal("), 1)
+                self.assertEqual(code.count("empty_strided("), 1)
+                self.assertIn("simdgroup_matrix<float, 8, 8>", code)
+                if expects_special_math:
+                    self.assertIn("special_math", code)
+                    self.assertIn("c10::metal::erf", code)
+
+        # 3. flag_template_buffer_has_other_users=True + multi-output epilogue
+        a32 = torch.randn(17, 33, device="mps", dtype=torch.float32)
+        b32 = torch.randn(33, 65, device="mps", dtype=torch.float32)
+
+        def multi_user_fn(x, y):
+            mm_out = torch.mm(x, y)
+            return mm_out, mm_out.relu()
+
+        with self._lower_mm_to_metal_template():
+            (act_mm, act_relu), (code_multi,) = run_and_get_code(
+                torch.compile(multi_user_fn), a32, b32
+            )
+        exp_mm, exp_relu = multi_user_fn(a32, b32)
+        self.assertEqual(act_mm, exp_mm, rtol=1e-4, atol=1e-4)
+        self.assertEqual(act_relu, exp_relu, rtol=1e-4, atol=1e-4)
+        self.assertEqual(code_multi.count("async_compile.metal("), 1)
+        self.assertEqual(code_multi.count("empty_strided("), 2)
+
+        # 4. Dynamic shapes + addmm + epilogue + 1x1 collapsed-0D + bool/where epilogue
+        with self._lower_mm_to_metal_template():
+            dyn_fn = torch.compile(
+                lambda x, y, r: torch.nn.functional.gelu(
+                    torch.mm(x, y) + r, approximate="none"
+                ),
+                dynamic=True,
+            )
+            r32 = torch.randn(17, 65, device="mps", dtype=torch.float32)
+            act_dyn, (code_dyn,) = run_and_get_code(dyn_fn, a32, b32, r32)
+            self.assertEqual(
+                act_dyn,
+                torch.nn.functional.gelu(torch.mm(a32, b32) + r32, approximate="none"),
+                rtol=1e-4,
+                atol=1e-4,
+            )
+            self.assertEqual(code_dyn.count("async_compile.metal("), 1)
+            self.assertEqual(code_dyn.count("empty_strided("), 1)
+
+            def where_fn(x, y, r):
+                mm_out = torch.mm(x, y)
+                return torch.where(mm_out > 0, mm_out, r)
+
+            act_where, (code_where,) = run_and_get_code(
+                torch.compile(where_fn), a32, b32, r32
+            )
+            self.assertEqual(act_where, where_fn(a32, b32, r32), rtol=1e-4, atol=1e-4)
+            self.assertEqual(code_where.count("async_compile.metal("), 1)
+
+        bias32 = torch.randn(65, device="mps", dtype=torch.float32)
+        with self._lower_mm_to_metal_template(has_bias=True):
+            act_addmm, (code_addmm,) = run_and_get_code(
+                torch.compile(
+                    lambda bi, x, y: torch.addmm(bi, x, y, alpha=0.5, beta=1.5).relu()
+                ),
+                bias32,
+                a32,
+                b32,
+            )
+        self.assertEqual(
+            act_addmm,
+            torch.addmm(bias32, a32, b32, alpha=0.5, beta=1.5).relu(),
+            rtol=1e-4,
+            atol=1e-4,
+        )
+        self.assertEqual(code_addmm.count("async_compile.metal("), 1)
+        self.assertEqual(code_addmm.count("empty_strided("), 1)
+
+        a1 = torch.randn(1, 4, device="mps", dtype=torch.float32)
+        b1 = torch.randn(4, 1, device="mps", dtype=torch.float32)
+        with self._lower_mm_to_metal_template():
+            act_1x1, (code_1x1,) = run_and_get_code(
+                torch.compile(lambda x, y: torch.mm(x, y).relu()), a1, b1
+            )
+        self.assertEqual(act_1x1, torch.mm(a1, b1).relu(), rtol=1e-4, atol=1e-4)
+        self.assertEqual(code_1x1.count("async_compile.metal("), 1)
+        self.assertEqual(code_1x1.count("empty_strided("), 1)
+
+
 
 @unittest.skipUnless(torch.backends.mps.is_available(), "MPS not available")
 @instantiate_parametrized_tests

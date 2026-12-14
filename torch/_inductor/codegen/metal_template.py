@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import functools
 import itertools
 import logging
@@ -16,17 +17,23 @@ from torch.utils._ordered_set import OrderedSet
 
 from .. import ir
 from ..codecache import code_hash
+from ..loop_body import MemoryUsageType
 from ..runtime.benchmarking import benchmarker
 from ..runtime.runtime_utils import compile_mps_shader
-from ..utils import ceildiv, sympy_index_symbol, sympy_product
+from ..sizevars import SimplifyIndexing
+from ..utils import ceildiv, sympy_index_symbol, sympy_product, sympy_subs
 from ..virtualized import V
-from .common import IndentedBuffer, KernelTemplate
+from .common import CSE, IndentedBuffer, KernelTemplate, RemovedArg
 from .mps import DTYPE_TO_METAL, MetalKernel, value_to_metal
+from .simd import SIMDScheduling
 from .simd_kernel_features import SIMDKernelFeatures
 
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Sequence
+
+    from ..ops_handler import StoreMode
+    from .common import CSEVariable
 
 
 log = logging.getLogger(__name__)
@@ -78,6 +85,177 @@ class MetalTemplateBuffer(ir.TemplateBuffer):
             f"MetalTemplateBuffer(layout={self.layout}, "
             f"bm={self.bm}, bn={self.bn}, bk={self.bk})"
         )
+
+
+def _coord_exprs_equal(expr1: sympy.Expr, expr2: sympy.Expr) -> bool:
+    if expr1 == expr2:
+        return True
+    return V.graph.sizevars.simplify(expr1 - expr2) == 0
+
+
+def _simplify_at_coord(
+    expr: sympy.Expr,
+    replacements: dict[sympy.Symbol, sympy.Expr],
+    coord_var_ranges: dict[sympy.Symbol, sympy.Expr],
+) -> sympy.Expr:
+    sub = sympy_subs(expr, replacements)
+    return V.graph.sizevars.simplify_with_ranges(sub, coord_var_ranges)
+
+
+def _epilogue_index_vars_for_node(
+    node: Any,
+    m_dim: sympy.Expr,
+    n_dim: sympy.Expr,
+    idx_m: sympy.Symbol,
+    idx_n: sympy.Symbol,
+) -> tuple[list[sympy.Expr], list[sympy.Expr]] | None:
+    body = getattr(node, "_body", None)
+    if body is None or body.reduce_vars or len(node._sizes[1]) != 0:
+        return None
+    iter_ranges = list(body.var_ranges.values())
+    if len(iter_ranges) != len(body.iter_vars):
+        return None
+    sizevars = V.graph.sizevars
+    if len(iter_ranges) == 0:
+        if sizevars.statically_known_equals(
+            m_dim, 1
+        ) and sizevars.statically_known_equals(n_dim, 1):
+            return ([], [])
+        return None
+    if len(iter_ranges) == 1:
+        if sizevars.statically_known_equals(iter_ranges[0], m_dim * n_dim):
+            return ([idx_m * n_dim + idx_n], [])
+        return None
+    if len(iter_ranges) == 2:
+        if sizevars.statically_known_equals(
+            iter_ranges[0], m_dim
+        ) and sizevars.statically_known_equals(iter_ranges[1], n_dim):
+            return ([idx_m, idx_n], [])
+        return None
+    return None
+
+
+def can_fuse_metal_template_epilogue(
+    node1: Any, node2: Any
+) -> tuple[bool, str | None]:
+    """Validate whether pointwise node2 can fuse as an epilogue into MetalTemplateBuffer node1."""
+    from .. import scheduler
+
+    template_buf = node1.get_template_node()
+    if not isinstance(template_buf, MetalTemplateBuffer):
+        return False, "MPS does not fuse into external templates"
+    if node2.is_template():
+        return False, "MPS does not fuse into templates as consumers"
+    if V.graph.cpp_wrapper:
+        return False, "MPS template fusion does not support cpp_wrapper"
+    if node2.is_reduction() or node2.has_aliasing_or_mutation():
+        return (
+            False,
+            "Metal template fusion only supports functional pointwise epilogues",
+        )
+
+    cap = MetalKernel.max_buffer_args - 1
+    if node1.scheduler.fusion_prevent_too_many_reads_and_writes(node1, node2, cap):
+        return False, "exceeds Metal max buffer args"
+
+    template_size = template_buf.get_size()
+    if len(template_size) != 2:
+        return False, "Metal template output must be 2D"
+    m_dim, n_dim = (sympy.sympify(s) for s in template_size)
+    idx_m = sympy_index_symbol("idx_m")
+    idx_n = sympy_index_symbol("idx_n")
+    coord_var_ranges = {idx_m: m_dim, idx_n: n_dim}
+
+    with patch.object(ir.FlexibleLayout, "allow_indexing", True):
+        tpl_coord_idx = V.graph.sizevars.simplify_with_ranges(
+            template_buf.make_indexer()([idx_m, idx_n]),
+            coord_var_ranges,
+        )
+    expected_coord_index: dict[str, sympy.Expr] = {
+        template_buf.get_name(): tpl_coord_idx
+    }
+
+    for existing in node1.get_nodes():
+        if existing.is_template():
+            continue
+        index_vars = _epilogue_index_vars_for_node(
+            existing, m_dim, n_dim, idx_m, idx_n
+        )
+        if index_vars is None:
+            return False, "existing epilogue domain mismatch"
+        replacements = dict(zip(existing._body.var_ranges.keys(), index_vars[0]))
+        for entry in existing._body.memory_usage[MemoryUsageType.STORE]:
+            if entry.buffer_name is not None:
+                expected_coord_index[entry.buffer_name] = _simplify_at_coord(
+                    existing._body.indexing_exprs[entry.index_name],
+                    replacements,
+                    coord_var_ranges,
+                )
+
+    for n in node2.get_nodes():
+        if (
+            not isinstance(n, scheduler.SchedulerNode)
+            or not isinstance(n.node, ir.ComputedBuffer)
+            or not isinstance(n.node.data, ir.Pointwise)
+        ):
+            return (
+                False,
+                "Metal template fusion requires pointwise ComputedBuffer epilogue",
+            )
+        if n.is_reduction() or n.has_aliasing_or_mutation():
+            return (
+                False,
+                "Metal template fusion only supports functional pointwise epilogues",
+            )
+        body = n._body
+        if (
+            body.has_op("device_assert_async")
+            or body.memory_usage[MemoryUsageType.CHECK_BOUNDS]
+            or body.memory_usage[MemoryUsageType.STORE_REDUCTION]
+        ):
+            return (
+                False,
+                "unsupported op or reduction store in Metal template epilogue",
+            )
+
+        index_vars = _epilogue_index_vars_for_node(n, m_dim, n_dim, idx_m, idx_n)
+        if index_vars is None:
+            return (
+                False,
+                "epilogue iteration domain does not match Metal template (M, N)",
+            )
+        replacements = dict(zip(body.var_ranges.keys(), index_vars[0]))
+
+        for entry in body.memory_usage[MemoryUsageType.STORE]:
+            if entry.mode is not None:
+                return (
+                    False,
+                    f"unsupported store mode {entry.mode} in Metal template epilogue",
+                )
+
+        for entry in body.memory_usage[MemoryUsageType.LOAD]:
+            if entry.buffer_name in expected_coord_index:
+                load_idx = _simplify_at_coord(
+                    body.indexing_exprs[entry.index_name],
+                    replacements,
+                    coord_var_ranges,
+                )
+                expected = expected_coord_index[entry.buffer_name]
+                if not _coord_exprs_equal(load_idx, expected):
+                    return (
+                        False,
+                        f"epilogue read of {entry.buffer_name} is not elementwise-aligned",
+                    )
+
+        for entry in body.memory_usage[MemoryUsageType.STORE]:
+            if entry.buffer_name is not None:
+                expected_coord_index[entry.buffer_name] = _simplify_at_coord(
+                    body.indexing_exprs[entry.index_name],
+                    replacements,
+                    coord_var_ranges,
+                )
+
+    return True, None
 
 
 class MetalTemplateCaller(ir.ChoiceCaller):
@@ -269,6 +447,48 @@ class MetalTemplateKernel(MetalKernel):
         self.load_input_fusion_allowed_inputs: OrderedSet[str] = OrderedSet()
         self.load_input_fused_inputs: OrderedSet[str] = OrderedSet()
         self.store_output_fused_inputs: OrderedSet[str] = OrderedSet()
+        self._in_epilogue_codegen: bool = False
+        self._epilogue_local_vars: dict[str, CSEVariable] = {}
+        self._epilogue_coord_var_ranges: dict[sympy.Symbol, sympy.Expr] = {}
+        self._epilogue_expected_coord_index: dict[str, sympy.Expr] = {}
+        self._epilogue_buffer_dtypes: dict[str, torch.dtype] = {}
+        self._epilogue_nodes: Sequence[Any] | None = None
+        self._flag_template_buffer_has_other_users: bool | None = None
+
+    def load(self, name: str, index: sympy.Expr) -> CSEVariable:
+        if self._in_epilogue_codegen and name in self._epilogue_local_vars:
+            expected = self._epilogue_expected_coord_index.get(name)
+            if expected is not None:
+                simplified = V.graph.sizevars.simplify_with_ranges(
+                    index, self._epilogue_coord_var_ranges
+                )
+                if not _coord_exprs_equal(simplified, expected):
+                    raise RuntimeError(
+                        f"MetalTemplateKernel epilogue load of {name} at {simplified} "
+                        f"does not match template coordinate {expected}"
+                    )
+            return self._epilogue_local_vars[name]
+        if self._in_epilogue_codegen:
+            self._epilogue_buffer_dtypes[name] = V.graph.get_dtype(name)
+        return super().load(name, index)
+
+    def store(
+        self,
+        name: str,
+        index: sympy.Expr,
+        value: CSEVariable,
+        mode: StoreMode = None,
+    ) -> None:
+        if self._in_epilogue_codegen:
+            if mode is not None:
+                raise RuntimeError(
+                    f"Unsupported store mode {mode} in MetalTemplateKernel epilogue"
+                )
+            self._epilogue_local_vars[name] = value
+            self._epilogue_buffer_dtypes[name] = V.graph.get_dtype(name)
+            if name in self.removed_buffers or name in V.graph.removed_buffers:
+                return
+        super().store(name, index, value, mode=mode)
 
     def _bias_index_args(
         self, bias_node: ir.IRNode, row_sym: sympy.Expr, col_sym: sympy.Expr
@@ -293,16 +513,145 @@ class MetalTemplateKernel(MetalKernel):
             return [r_idx, c_idx]
         raise ValueError(f"Unsupported bias rank {len(bias_size)}: {bias_size}")
 
+    def _lower_epilogue_nodes(
+        self,
+        template_node: Any,
+        ep_list: Sequence[Any],
+        m_dim: sympy.Expr,
+        n_dim: sympy.Expr,
+        keep_template_output: bool,
+    ) -> str:
+        out_name = self.output_node.get_name()
+        if not keep_template_output:
+            self.removed_buffers.add(out_name)
+            V.graph.removed_buffers.add(out_name)
+
+        if V.graph.scheduler is not None:
+            fused_names: OrderedSet[str] = OrderedSet()
+            if template_node is not None and hasattr(template_node, "get_nodes"):
+                fused_names.update(n.get_name() for n in template_node.get_nodes())
+            elif out_name in V.graph.scheduler.name_to_buf:
+                fused_names.add(
+                    V.graph.scheduler.name_to_buf[out_name].defining_op_name()
+                )
+            for ep in ep_list:
+                fused_names.add(ep.get_name())
+            for ep in ep_list:
+                for buf_name in ep.get_buffer_names():
+                    if (
+                        buf_name not in self.must_keep_buffers
+                        and buf_name not in self.args.input_buffers
+                        and V.graph.scheduler.can_buffer_be_removed_through_fusion(
+                            buf_name, fused_names
+                        )
+                    ):
+                        self.removed_buffers.add(buf_name)
+
+        idx_m = sympy_index_symbol("idx_m")
+        idx_n = sympy_index_symbol("idx_n")
+        coord_var_ranges = {idx_m: m_dim, idx_n: n_dim}
+        with patch.object(ir.FlexibleLayout, "allow_indexing", True):
+            tpl_coord_idx = V.graph.sizevars.simplify_with_ranges(
+                self.output_node.make_indexer()([idx_m, idx_n]),
+                coord_var_ranges,
+            )
+        expected_coord_index: dict[str, sympy.Expr] = {out_name: tpl_coord_idx}
+
+        epilogue_code = IndentedBuffer()
+        kernel_ctx: contextlib.AbstractContextManager[Any] = (
+            contextlib.nullcontext() if V.kernel is self else self
+        )
+        with kernel_ctx:
+            epilogue_cse = CSE(
+                prefix=self.newvar_prefix,
+                suffix=self.suffix,
+                name_prefix="ep",
+            )
+            acc_cse_var = epilogue_cse.namedvar("acc_val", dtype=torch.float32)
+            epilogue_cse.store_cache[out_name] = acc_cse_var
+
+            prev_cse = self.cse
+            prev_in_epilogue = self._in_epilogue_codegen
+            prev_local_vars = self._epilogue_local_vars
+            prev_coord_ranges = self._epilogue_coord_var_ranges
+            prev_expected_coord = self._epilogue_expected_coord_index
+            self.cse = epilogue_cse
+            self._in_epilogue_codegen = True
+            self._epilogue_local_vars = {out_name: acc_cse_var}
+            self._epilogue_coord_var_ranges = coord_var_ranges
+            self._epilogue_expected_coord_index = expected_coord_index
+            try:
+                epilogue_code.writeline("{")
+                with epilogue_code.indent():
+                    epilogue_code.writeline("long idx_m = global_row;")
+                    epilogue_code.writeline("long idx_n = global_col;")
+                    for ep_node in ep_list:
+                        index_vars = _epilogue_index_vars_for_node(
+                            ep_node, m_dim, n_dim, idx_m, idx_n
+                        )
+                        if index_vars is None:
+                            raise RuntimeError(
+                                f"Epilogue node {ep_node.get_name()} domain does not "
+                                f"match MetalTemplateBuffer shape ({m_dim}, {n_dim})"
+                            )
+                        replacements = dict(
+                            zip(ep_node._body.var_ranges.keys(), index_vars[0])
+                        )
+                        for entry in ep_node._body.memory_usage[MemoryUsageType.LOAD]:
+                            if entry.buffer_name in expected_coord_index:
+                                load_idx = _simplify_at_coord(
+                                    ep_node._body.indexing_exprs[entry.index_name],
+                                    replacements,
+                                    coord_var_ranges,
+                                )
+                                expected = expected_coord_index[entry.buffer_name]
+                                if not _coord_exprs_equal(load_idx, expected):
+                                    raise RuntimeError(
+                                        f"Epilogue read of {entry.buffer_name} at "
+                                        f"{load_idx} does not match template "
+                                        f"coordinate {expected}"
+                                    )
+
+                        SIMDScheduling._prepare_loop_body(ep_node._body)
+                        with (
+                            V.set_ops_handler(
+                                SimplifyIndexing(V.get_ops_handler(), coord_var_ranges)
+                            ),
+                            V.kernel.set_current_node(ep_node),
+                        ):
+                            ep_node._body(*index_vars)
+
+                        for entry in ep_node._body.memory_usage[MemoryUsageType.STORE]:
+                            if entry.buffer_name is not None:
+                                expected_coord_index[entry.buffer_name] = (
+                                    _simplify_at_coord(
+                                        ep_node._body.indexing_exprs[entry.index_name],
+                                        replacements,
+                                        coord_var_ranges,
+                                    )
+                                )
+
+                        epilogue_code.splice(self.loads)
+                        epilogue_code.splice(self.compute)
+                        epilogue_code.splice(self.stores)
+                        self.loads.clear()
+                        self.compute.clear()
+                        self.stores.clear()
+                epilogue_code.writeline("}")
+                return epilogue_code.getvalue()
+            finally:
+                self.cse = prev_cse
+                self._in_epilogue_codegen = prev_in_epilogue
+                self._epilogue_local_vars = prev_local_vars
+                self._epilogue_coord_var_ranges = prev_coord_ranges
+                self._epilogue_expected_coord_index = prev_expected_coord
+
     def render_metal_source(
         self,
         template_node: Any = None,
         epilogue_nodes: Sequence[Any] | None = None,
+        flag_template_buffer_has_other_users: bool | None = None,
     ) -> str:
-        if epilogue_nodes:
-            raise NotImplementedError(
-                "Epilogue fusion is not yet supported in MetalTemplateKernel"
-            )
-
         if self.has_bias:
             if len(self.input_nodes) != 3:
                 raise ValueError(
@@ -317,12 +666,41 @@ class MetalTemplateKernel(MetalKernel):
             bias_node = None
             a_node, b_node = self.input_nodes
 
+        ep_list = (
+            [n for ep in epilogue_nodes for n in ep.get_nodes()]
+            if epilogue_nodes
+            else []
+        )
+
         out_name = self.output_node.get_name()
-        out_ptr = self.args.output(out_name)
         out_dtype = self.output_node.get_dtype()
         out_metal_t = DTYPE_TO_METAL[out_dtype]
 
-        buffer_dtypes: dict[str, torch.dtype] = {}
+        if not ep_list:
+            keep_template_output = True
+        elif flag_template_buffer_has_other_users is not None:
+            keep_template_output = bool(flag_template_buffer_has_other_users)
+        elif V.graph.scheduler is not None:
+            fused_names: OrderedSet[str] = OrderedSet(n.get_name() for n in ep_list)
+            if template_node is not None and hasattr(template_node, "get_nodes"):
+                fused_names.update(n.get_name() for n in template_node.get_nodes())
+            elif out_name in V.graph.scheduler.name_to_buf:
+                fused_names.add(
+                    V.graph.scheduler.name_to_buf[out_name].defining_op_name()
+                )
+            keep_template_output = (
+                not V.graph.scheduler.can_buffer_be_removed_through_fusion(
+                    out_name, fused_names
+                )
+            )
+        else:
+            keep_template_output = False
+
+        buffer_dtypes: dict[str, torch.dtype] = {out_name: out_dtype}
+        out_ptr = ""
+        if keep_template_output:
+            out_ptr = self.args.output(out_name)
+
         bias_ptr = ""
         if bias_node is not None:
             bias_ptr = self.args.input(bias_node.get_name())
@@ -341,8 +719,10 @@ class MetalTemplateKernel(MetalKernel):
             _, n_dim = b_node.get_size()
             a_index_str = self.index_to_str(a_node.make_indexer()([row_sym, k_sym]))
             b_index_str = self.index_to_str(b_node.make_indexer()([k_sym, col_sym]))
-            out_index_str = self.index_to_str(
-                self.output_node.make_indexer()([row_sym, col_sym])
+            out_index_str = (
+                self.index_to_str(self.output_node.make_indexer()([row_sym, col_sym]))
+                if keep_template_output
+                else ""
             )
             bias_index_str = ""
             if bias_node is not None:
@@ -353,6 +733,16 @@ class MetalTemplateKernel(MetalKernel):
             m_str = self.index_to_str(sympy.sympify(m_dim))
             n_str = self.index_to_str(sympy.sympify(n_dim))
             k_str = self.index_to_str(sympy.sympify(k_dim))
+
+        epilogue_src = ""
+        if ep_list:
+            epilogue_src = self._lower_epilogue_nodes(
+                template_node,
+                ep_list,
+                sympy.sympify(m_dim),
+                sympy.sympify(n_dim),
+                keep_template_output,
+            )
 
         bm, bn, bk = self.bm, self.bn, self.bk
         wm, wn, num_sg = self.wm, self.wn, self.num_sg
@@ -372,11 +762,29 @@ class MetalTemplateKernel(MetalKernel):
         code.writeline(f"kernel void {self.kernel_name}(")
         with code.indent():
             for outer, inner in self.args.output_buffers.items():
-                if outer in self.removed_buffers:
+                if outer in self.removed_buffers or isinstance(inner, RemovedArg):
                     continue
-                code.writeline(f"device {out_metal_t}* {inner},")
+                buf_dtype = (
+                    buffer_dtypes.get(outer)
+                    or self._epilogue_buffer_dtypes.get(outer)
+                    or V.graph.get_dtype(outer)
+                )
+                code.writeline(f"device {DTYPE_TO_METAL[buf_dtype]}* {inner},")
             for outer, inner in self.args.input_buffers.items():
-                in_metal_t = DTYPE_TO_METAL[buffer_dtypes[outer]]
+                if outer in self.removed_buffers or isinstance(inner, RemovedArg):
+                    continue
+                buf_dtype = (
+                    buffer_dtypes.get(outer)
+                    or self._epilogue_buffer_dtypes.get(outer)
+                    or V.graph.get_dtype(outer)
+                )
+                if buf_dtype == torch.float64:
+                    outer_buf = V.graph.try_get_buffer(outer)
+                    if outer_buf is None or outer_buf.get_size() != []:
+                        raise RuntimeError("float64 is not supported by MPS")
+                    in_metal_t = "float"
+                else:
+                    in_metal_t = DTYPE_TO_METAL[buf_dtype]
                 code.writeline(f"constant {in_metal_t}* {inner},")
             for sizevar_name in self.args.sizevars.values():
                 code.writeline(f"constant long& {sizevar_name},")
@@ -519,9 +927,12 @@ class MetalTemplateKernel(MetalKernel):
                                         code.writeline(
                                             f"acc_val = acc_val + static_cast<float>({beta_str}) * bias_val;"
                                         )
-                            code.writeline(
-                                f"{out_ptr}[{out_index_str}] = static_cast<{out_metal_t}>(acc_val);"
-                            )
+                            if keep_template_output:
+                                code.writeline(
+                                    f"{out_ptr}[{out_index_str}] = static_cast<{out_metal_t}>(acc_val);"
+                                )
+                            if epilogue_src:
+                                code.splice(epilogue_src)
                         code.writeline("}")
                     code.writeline("}")
                 code.writeline("}")
@@ -533,9 +944,18 @@ class MetalTemplateKernel(MetalKernel):
         self,
         template_node: Any = None,
         epilogue_nodes: Sequence[Any] | None = None,
+        flag_template_buffer_has_other_users: bool | None = None,
     ) -> str:
+        if epilogue_nodes is None:
+            epilogue_nodes = self._epilogue_nodes
+        if flag_template_buffer_has_other_users is None:
+            flag_template_buffer_has_other_users = (
+                self._flag_template_buffer_has_other_users
+            )
         metal_src = self.render_metal_source(
-            template_node=template_node, epilogue_nodes=epilogue_nodes
+            template_node=template_node,
+            epilogue_nodes=epilogue_nodes,
+            flag_template_buffer_has_other_users=flag_template_buffer_has_other_users,
         )
         wrapper = IndentedBuffer()
         if V.graph.cpp_wrapper:
@@ -570,10 +990,32 @@ class MetalTemplateKernel(MetalKernel):
         store_output_input_producer_groups: dict[str, Any],
         prologue_preserves_zero_mask_fn: Any,
         render: Callable[[], Any],
+        flag_template_buffer_has_other_users: bool | None = None,
     ) -> str:
         if buf_name_to_prologue_group or store_output_input_producer_groups:
             raise NotImplementedError(
                 "Prologue fusion is not supported in MetalTemplateKernel"
+            )
+        self._epilogue_nodes = epilogue_nodes
+        if flag_template_buffer_has_other_users is not None:
+            self._flag_template_buffer_has_other_users = (
+                flag_template_buffer_has_other_users
+            )
+        elif (
+            epilogue_nodes
+            and template_node is not None
+            and scheduling is not None
+            and getattr(scheduling, "scheduler", None) is not None
+        ):
+            fused_names = OrderedSet(
+                n.get_name()
+                for node in [template_node, *epilogue_nodes]
+                for n in node.get_nodes()
+            )
+            self._flag_template_buffer_has_other_users = (
+                not scheduling.scheduler.can_buffer_be_removed_through_fusion(
+                    self.output_node.get_name(), fused_names
+                )
             )
         with self:
             rendered = render()
@@ -740,6 +1182,8 @@ class MetalMMTemplate(KernelTemplate):
 
             def make_kernel_render(
                 out_node: ir.IRNode,
+                flag_template_buffer_has_other_users: bool | None = None,
+                epilogue_nodes: Sequence[Any] | None = None,
                 hint_override: int | None = None,
                 *,
                 _bm: int = bm,
@@ -760,7 +1204,11 @@ class MetalMMTemplate(KernelTemplate):
                 )
 
                 def render() -> str:
-                    return render_kernel.render()
+                    return render_kernel.render(
+                        template_node=out_node,
+                        epilogue_nodes=epilogue_nodes,
+                        flag_template_buffer_has_other_users=flag_template_buffer_has_other_users,
+                    )
 
                 return render_kernel, render
 

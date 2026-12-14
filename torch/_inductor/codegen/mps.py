@@ -1480,15 +1480,16 @@ class MetalScheduling(SIMDScheduling):
         super().__init__(scheduler)
 
     def can_fuse(self, node1: BaseSchedulerNode, node2: BaseSchedulerNode) -> bool:
-        # MPS has no Metal templates, so every template here is an external one
-        # (e.g. Helion), whose fusion hooks generate Triton code; fusing other
-        # nodes into it gives wrong results or breaks MPS wrapper codegen. Helion
-        # turns template fusion off on Metal; this covers templates that leave it
-        # on. A multi-output template still absorbs its MultiOutput children: the
-        # scheduler fuses those before asking the backend.
-        if node1.is_template() or node2.is_template():
-            WhyNoFuse(node1, node2)("MPS does not fuse into external templates")
+        if node2.is_template():
+            WhyNoFuse(node1, node2)("MPS does not fuse into templates as consumers")
             return False
+        if node1.is_template():
+            from .metal_template import can_fuse_metal_template_epilogue
+
+            fusable, reason = can_fuse_metal_template_epilogue(node1, node2)
+            if not fusable:
+                WhyNoFuse(node1, node2)(reason or "Metal template fusion rejected")
+            return fusable
         cap = MetalKernel.max_buffer_args - 1
         too_many = node1.scheduler.fusion_prevent_too_many_reads_and_writes
         if V.graph.cpp_wrapper and too_many(node1, node2, cap):
@@ -1496,7 +1497,14 @@ class MetalScheduling(SIMDScheduling):
         return super().can_fuse(node1, node2)
 
     can_fuse_vertical = can_fuse
-    can_fuse_horizontal = can_fuse
+
+    def can_fuse_horizontal(
+        self, node1: BaseSchedulerNode, node2: BaseSchedulerNode
+    ) -> bool:
+        if node1.is_template() or node2.is_template():
+            WhyNoFuse(node1, node2)("MPS does not horizontally fuse templates")
+            return False
+        return self.can_fuse(node1, node2)
 
     def codegen_template(
         self,
@@ -1507,6 +1515,67 @@ class MetalScheduling(SIMDScheduling):
         only_gen_src_code: bool = False,
         hint_override: int | None = None,
     ) -> str | None:
+        from .metal_template import MetalTemplateBuffer
+
+        if isinstance(template_node.node, MetalTemplateBuffer):
+            if prologue_nodes:
+                raise NotImplementedError(
+                    "Prologue fusion is not supported in MetalTemplateKernel"
+                )
+            _, (_numel, rnumel) = template_node.group
+            if rnumel != 1:
+                raise AssertionError(f"expected rnumel == 1, got {rnumel}")
+            tbuf = template_node.node
+            if epilogue_nodes and self.scheduler is not None:
+                fused_names = OrderedSet(
+                    n.get_name()
+                    for node in [template_node, *epilogue_nodes]
+                    for n in node.get_nodes()
+                )
+                flag_template_buffer_has_other_users = (
+                    not self.scheduler.can_buffer_be_removed_through_fusion(
+                        tbuf.get_name(), fused_names
+                    )
+                )
+            else:
+                flag_template_buffer_has_other_users = False
+
+            kernel, render = tbuf.make_kernel_render(
+                tbuf,
+                flag_template_buffer_has_other_users=flag_template_buffer_has_other_users,
+                epilogue_nodes=epilogue_nodes,
+                hint_override=hint_override,
+            )
+            src_code = kernel.codegen_template_body(
+                self,
+                template_node,
+                epilogue_nodes,
+                {},
+                {},
+                None,
+                render,
+                flag_template_buffer_has_other_users=flag_template_buffer_has_other_users,
+            )
+            if only_gen_src_code:
+                return src_code
+
+            V.graph.removed_buffers |= kernel.removed_buffers
+            V.graph.inplaced_to_remove |= kernel.inplaced_to_remove
+            node_schedule = [template_node, *epilogue_nodes]
+            with V.set_kernel_handler(kernel):
+                template_node.mark_run()
+                for node in epilogue_nodes:
+                    node.mark_run()
+
+            kernel.kernel_name = self.define_kernel(src_code, node_schedule, kernel)
+            self.codegen_comment(node_schedule, kernel.kernel_name)
+            with V.graph.wrapper_code.kernel_profile_scope(
+                kernel.kernel_name, node_schedule
+            ):
+                kernel.call_kernel(kernel.kernel_name, tbuf)
+            self.free_buffers_in_scheduler()
+            return None
+
         # Checked before rendering, since rendering is where Helion autotunes.
         if V.graph.cpp_wrapper:
             raise NotImplementedError(
