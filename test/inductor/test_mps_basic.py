@@ -1253,6 +1253,12 @@ class MPSBasicTests(TestCase):
                 self.assertEqual(code.count("async_compile.metal("), 1)
                 self.assertEqual(code.count("empty_strided("), 1)
                 self.assertIn("simdgroup_matrix<float, 8, 8>", code)
+                frag_t = {
+                    torch.float32: "float",
+                    torch.float16: "half",
+                    torch.bfloat16: "bfloat",
+                }[dtype]
+                self.assertIn(f"simdgroup_matrix<{frag_t}, 8, 8>", code)
                 if expects_special_math:
                     self.assertIn("special_math", code)
                     self.assertIn("c10::metal::erf", code)
@@ -1347,7 +1353,15 @@ class MPSBasicTests(TestCase):
                 return dict(rtol=5e-3, atol=5e-3)
             return dict(rtol=2e-2, atol=2e-2)
 
-        def run_case(fn, args, *, backend_mode, expected_metal_kernels=1, tol=None):
+        def run_case(
+            fn,
+            args,
+            *,
+            backend_mode,
+            expected_metal_kernels=1,
+            tol=None,
+            dtype=torch.float32,
+        ):
             torch._dynamo.reset()
             ctx = (
                 inductor_config.patch(
@@ -1370,6 +1384,13 @@ class MPSBasicTests(TestCase):
                     code.count("async_compile.metal("), expected_metal_kernels
                 )
                 self.assertIn("simdgroup_matrix<float, 8, 8>", code)
+                frag_t = {
+                    torch.float32: "float",
+                    torch.float16: "half",
+                    torch.bfloat16: "bfloat",
+                }[dtype]
+                self.assertIn(f"simdgroup_matrix<{frag_t}, 8, 8>", code)
+                self.assertIn("device const ", code)
             return code
 
         # 1. mm + epilogues, addmm + epilogues, F.linear + residual, and gated FFN
@@ -1441,6 +1462,7 @@ class MPSBasicTests(TestCase):
                         backend_mode=backend_mode,
                         expected_metal_kernels=expected_kernels,
                         tol=tol,
+                        dtype=dtype,
                     )
 
         # 2. Multi-user intermediate (both raw GEMM output and epilogue output returned)

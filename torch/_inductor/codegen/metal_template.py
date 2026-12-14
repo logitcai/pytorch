@@ -584,7 +584,6 @@ class MetalTemplateKernel(MetalKernel):
         out_name = self.output_node.get_name()
         if not keep_template_output:
             self.removed_buffers.add(out_name)
-            V.graph.removed_buffers.add(out_name)
 
         if V.graph.scheduler is not None:
             fused_names: OrderedSet[str] = OrderedSet()
@@ -635,6 +634,7 @@ class MetalTemplateKernel(MetalKernel):
             prev_local_vars = self._epilogue_local_vars
             prev_coord_ranges = self._epilogue_coord_var_ranges
             prev_expected_coord = self._epilogue_expected_coord_index
+            prev_epilogue_buffer_dtypes = dict(self._epilogue_buffer_dtypes)
             self.cse = epilogue_cse
             self._in_epilogue_codegen = True
             self._epilogue_local_vars = {out_name: acc_cse_var}
@@ -713,6 +713,7 @@ class MetalTemplateKernel(MetalKernel):
                 self._epilogue_local_vars = prev_local_vars
                 self._epilogue_coord_var_ranges = prev_coord_ranges
                 self._epilogue_expected_coord_index = prev_expected_coord
+                self._epilogue_buffer_dtypes = prev_epilogue_buffer_dtypes
 
     def render_metal_source(
         self,
@@ -785,6 +786,8 @@ class MetalTemplateKernel(MetalKernel):
         with patch.object(ir.FlexibleLayout, "allow_indexing", True):
             m_dim, k_dim = a_node.get_size()
             _, n_dim = b_node.get_size()
+            a_stride = a_node.get_stride()
+            b_stride = b_node.get_stride()
             a_index_str = self.index_to_str(a_node.make_indexer()([row_sym, k_sym]))
             b_index_str = self.index_to_str(b_node.make_indexer()([k_sym, col_sym]))
             out_index_str = (
@@ -819,8 +822,17 @@ class MetalTemplateKernel(MetalKernel):
         sg_n = bn // wn
         tm = sg_m // 8
         tn = sg_n // 8
-        lda = bk + 1
-        ldb = bn + 1
+        # kMatmulTilePad = 8 avoids threadgroup memory bank conflicts (Matmul.h).
+        lda = bk + 8
+        ldb = bn + 8
+        a_row_major = V.graph.sizevars.statically_known_equals(a_stride[1], 1)
+        b_row_major = V.graph.sizevars.statically_known_equals(b_stride[1], 1)
+        a_dtype = a_node.get_dtype()
+        b_dtype = b_node.get_dtype()
+        if a_dtype == b_dtype and a_dtype in _SUPPORTED_DTYPES:
+            mat_metal_t = DTYPE_TO_METAL[a_dtype]
+        else:
+            mat_metal_t = "float"
 
         code = IndentedBuffer()
         for header in sorted(self.headers):
@@ -853,7 +865,13 @@ class MetalTemplateKernel(MetalKernel):
                     in_metal_t = "float"
                 else:
                     in_metal_t = DTYPE_TO_METAL[buf_dtype]
-                code.writeline(f"constant {in_metal_t}* {inner},")
+                addr_space = (
+                    "constant"
+                    if buf_dtype == torch.float64
+                    or V.graph.is_zero_dim_cpu_buffer(outer)
+                    else "device const"
+                )
+                code.writeline(f"{addr_space} {in_metal_t}* {inner},")
             for sizevar_name in self.args.sizevars.values():
                 code.writeline(f"constant long& {sizevar_name},")
             code.writeline("uint3 tgid [[threadgroup_position_in_grid]],")
@@ -870,8 +888,8 @@ class MetalTemplateKernel(MetalKernel):
             code.writeline(f"const uint block_n = tgid.x * {bn}u;")
             code.writeline(f"const uint warp_m = (sg_id / {wn}u) * {sg_m}u;")
             code.writeline(f"const uint warp_n = (sg_id % {wn}u) * {sg_n}u;")
-            code.writeline(f"threadgroup float As[{bm}][{lda}];")
-            code.writeline(f"threadgroup float Bs[{bk}][{ldb}];")
+            code.writeline(f"threadgroup {mat_metal_t} As[{bm}][{lda}];")
+            code.writeline(f"threadgroup {mat_metal_t} Bs[{bk}][{ldb}];")
             code.writeline(f"metal::simdgroup_matrix<float, 8, 8> acc[{tm}][{tn}];")
             code.writeline(f"for (int mi = 0; mi < {tm}; ++mi) {{")
             with code.indent():
@@ -892,13 +910,18 @@ class MetalTemplateKernel(MetalKernel):
                     f"for (uint i = tid; i < {bm * bk}u; i += {threads_per_group}u) {{"
                 )
                 with code.indent():
-                    code.writeline(f"uint r = i / {bk}u;")
-                    code.writeline(f"uint c = i % {bk}u;")
+                    if a_row_major:
+                        code.writeline(f"uint r = i / {bk}u;")
+                        code.writeline(f"uint c = i % {bk}u;")
+                    else:
+                        code.writeline(f"uint r = i % {bm}u;")
+                        code.writeline(f"uint c = i / {bm}u;")
                     code.writeline("long global_row = static_cast<long>(block_m + r);")
                     code.writeline("long global_k = k_start + static_cast<long>(c);")
                     code.writeline(
                         f"As[r][c] = (global_row < M && global_k < K) "
-                        f"? static_cast<float>({a_ptr}[{a_index_str}]) : 0.0f;"
+                        f"? static_cast<{mat_metal_t}>({a_ptr}[{a_index_str}]) "
+                        f": static_cast<{mat_metal_t}>(0);"
                     )
                 code.writeline("}")
 
@@ -906,13 +929,18 @@ class MetalTemplateKernel(MetalKernel):
                     f"for (uint i = tid; i < {bk * bn}u; i += {threads_per_group}u) {{"
                 )
                 with code.indent():
-                    code.writeline(f"uint r = i / {bn}u;")
-                    code.writeline(f"uint c = i % {bn}u;")
+                    if b_row_major:
+                        code.writeline(f"uint r = i / {bn}u;")
+                        code.writeline(f"uint c = i % {bn}u;")
+                    else:
+                        code.writeline(f"uint r = i % {bk}u;")
+                        code.writeline(f"uint c = i / {bk}u;")
                     code.writeline("long global_k = k_start + static_cast<long>(r);")
                     code.writeline("long global_col = static_cast<long>(block_n + c);")
                     code.writeline(
                         f"Bs[r][c] = (global_k < K && global_col < N) "
-                        f"? static_cast<float>({b_ptr}[{b_index_str}]) : 0.0f;"
+                        f"? static_cast<{mat_metal_t}>({b_ptr}[{b_index_str}]) "
+                        f": static_cast<{mat_metal_t}>(0);"
                     )
                 code.writeline("}")
 
@@ -922,10 +950,10 @@ class MetalTemplateKernel(MetalKernel):
                 code.writeline(f"for (int kk = 0; kk < {bk}; kk += 8) {{")
                 with code.indent():
                     code.writeline(
-                        f"metal::simdgroup_matrix<float, 8, 8> a_frag[{tm}];"
+                        f"metal::simdgroup_matrix<{mat_metal_t}, 8, 8> a_frag[{tm}];"
                     )
                     code.writeline(
-                        f"metal::simdgroup_matrix<float, 8, 8> b_frag[{tn}];"
+                        f"metal::simdgroup_matrix<{mat_metal_t}, 8, 8> b_frag[{tn}];"
                     )
                     code.writeline(f"for (int mi = 0; mi < {tm}; ++mi) {{")
                     with code.indent():
@@ -978,23 +1006,22 @@ class MetalTemplateKernel(MetalKernel):
                             code.writeline(
                                 "float acc_val = acc[mi][ni].thread_elements()[elem];"
                             )
-                            if self.has_bias:
-                                if self.alpha != 1:
-                                    alpha_str = value_to_metal(float(self.alpha))
+                            if self.alpha != 1:
+                                alpha_str = value_to_metal(float(self.alpha))
+                                code.writeline(
+                                    f"acc_val = acc_val * static_cast<float>({alpha_str});"
+                                )
+                            if self.has_bias and self.beta != 0:
+                                code.writeline(
+                                    f"float bias_val = static_cast<float>({bias_ptr}[{bias_index_str}]);"
+                                )
+                                if self.beta == 1:
+                                    code.writeline("acc_val = acc_val + bias_val;")
+                                else:
+                                    beta_str = value_to_metal(float(self.beta))
                                     code.writeline(
-                                        f"acc_val = acc_val * static_cast<float>({alpha_str});"
+                                        f"acc_val = acc_val + static_cast<float>({beta_str}) * bias_val;"
                                     )
-                                if self.beta != 0:
-                                    code.writeline(
-                                        f"float bias_val = static_cast<float>({bias_ptr}[{bias_index_str}]);"
-                                    )
-                                    if self.beta == 1:
-                                        code.writeline("acc_val = acc_val + bias_val;")
-                                    else:
-                                        beta_str = value_to_metal(float(self.beta))
-                                        code.writeline(
-                                            f"acc_val = acc_val + static_cast<float>({beta_str}) * bias_val;"
-                                        )
                             if keep_template_output:
                                 code.writeline(
                                     f"{out_ptr}[{out_index_str}] = static_cast<{out_metal_t}>(acc_val);"
