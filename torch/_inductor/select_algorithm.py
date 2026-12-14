@@ -4792,8 +4792,10 @@ class AlgorithmSelectorCache(PersistentCache):
         # Templates selected with input_gen_fns require specific input data to avoid IMA
         # Passing custom input gen fns to benchmark_fusion NYI, so skip deferred template selection
         # TODO(jgong5): support multi-template on CPU C++ backend
-        if input_gen_fns is not None or (
-            layout.device.type == "cpu" and config.cpu_backend != "triton"
+        if (
+            input_gen_fns is not None
+            or (layout.device.type == "cpu" and config.cpu_backend != "triton")
+            or layout.device.type == "mps"
         ):
             return_multi_template = False
 

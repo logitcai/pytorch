@@ -24,6 +24,7 @@ from torch.utils._ordered_set import OrderedSet
 from .. import config as inductor_config, distributed_autotune, lowering as L
 from ..codegen.cutlass.gemm_template import CUTLASS2xGemmTemplate, CUTLASS3xGemmTemplate
 from ..codegen.flydsl.flydsl_template import FlyDSLTemplate
+from ..codegen.metal_template import MetalMMTemplate
 from ..codegen.rocm.ck_tile_universal_gemm_template import CKTileGemmTemplate
 from ..codegen.rocm.ck_universal_gemm_template import CKGemmTemplate
 from ..codegen.subgraph import SubgraphChoiceCaller, SubgraphTemplate
@@ -575,6 +576,24 @@ def _check_mm_out_dtype(mat1, mat2, out_dtype: torch.dtype) -> None:
     )
 
 
+def use_metal_mm_template(
+    layout: Layout,
+    mat1: IRNode,
+    mat2: IRNode,
+    is_nonzero: bool,
+) -> bool:
+    """Return whether MetalMMTemplate can handle this MPS GEMM."""
+    return (
+        is_nonzero
+        and layout.device.type == "mps"
+        and not V.graph.cpp_wrapper
+        and bool(inductor_config.max_autotune or inductor_config.max_autotune_gemm)
+        and _use_autotune_backend("METAL")
+        and layout.dtype in (torch.float32, torch.float16, torch.bfloat16)
+        and mat1.get_dtype() == mat2.get_dtype() == layout.dtype
+    )
+
+
 @register_lowering(aten.mm, type_promotion_kind=None)
 def tuned_mm(mat1, mat2, out_dtype=None, *, layout=None):
     """
@@ -783,6 +802,13 @@ def tuned_mm(mat1, mat2, out_dtype=None, *, layout=None):
 
     if out_dtype is None and use_cpp_gemm_template(layout, mat1, mat2):
         CppGemmTemplate.add_choices(
+            choices,
+            layout,
+            kernel_inputs.nodes(),
+        )
+
+    if out_dtype is None and use_metal_mm_template(layout, mat1, mat2, is_nonzero):
+        MetalMMTemplate.add_choices(
             choices,
             layout,
             kernel_inputs.nodes(),
@@ -1153,6 +1179,16 @@ def tuned_addmm(inp, mat1, mat2, out_dtype=None, *, alpha=1, beta=1, layout=None
 
     if use_cpp_gemm_template(layout, mat1, mat2):
         CppGemmTemplate.add_choices(
+            choices,
+            layout,
+            kernel_inputs.nodes(),
+            alpha=alpha,
+            beta=beta,
+            has_bias=True,
+        )
+
+    if use_metal_mm_template(layout, mat1, mat2, is_nonzero):
+        MetalMMTemplate.add_choices(
             choices,
             layout,
             kernel_inputs.nodes(),

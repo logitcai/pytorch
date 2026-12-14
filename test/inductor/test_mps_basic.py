@@ -1333,6 +1333,186 @@ class MPSBasicTests(TestCase):
         self.assertEqual(code_1x1.count("async_compile.metal("), 1)
         self.assertEqual(code_1x1.count("empty_strided("), 1)
 
+    def test_mps_gemm_epilogue_fusion(self):
+        F = torch.nn.functional
+        self.assertIn("METAL", inductor_config.max_autotune_gemm_backends)
+
+        torch.manual_seed(0)
+        m, n, k = 17, 131, 67
+
+        def tol_for(dtype):
+            if dtype == torch.float32:
+                return dict(rtol=1e-4, atol=1e-4)
+            if dtype == torch.float16:
+                return dict(rtol=5e-3, atol=5e-3)
+            return dict(rtol=2e-2, atol=2e-2)
+
+        def run_case(fn, args, *, backend_mode, expected_metal_kernels=1, tol=None):
+            torch._dynamo.reset()
+            ctx = (
+                inductor_config.patch(
+                    force_disable_caches=True,
+                    max_autotune_gemm_backends=backend_mode,
+                )
+                if backend_mode is not None
+                else inductor_config.patch(force_disable_caches=True)
+            )
+            with ctx:
+                compiled = torch.compile(fn, mode="max-autotune")
+                actual, (code,) = run_and_get_code(compiled, *args)
+            expected = fn(*args)
+            tol_kwargs = tol or dict(rtol=1e-4, atol=1e-4)
+            self.assertEqual(actual, expected, **tol_kwargs)
+            if backend_mode == "METAL":
+                self.assertNotIn("extern_kernels.mm", code)
+                self.assertNotIn("extern_kernels.addmm", code)
+                self.assertEqual(
+                    code.count("async_compile.metal("), expected_metal_kernels
+                )
+                self.assertIn("simdgroup_matrix<float, 8, 8>", code)
+            return code
+
+        # 1. mm + epilogues, addmm + epilogues, F.linear + residual, and gated FFN
+        for dtype in [torch.float32, torch.float16, torch.bfloat16]:
+            tol = tol_for(dtype)
+            x = torch.randn(m, k, device=self.device, dtype=dtype)
+            w = torch.randn(k, n, device=self.device, dtype=dtype)
+            x_t = torch.randn(k, m, device=self.device, dtype=dtype).t()
+            w_t = torch.randn(n, k, device=self.device, dtype=dtype).t()
+            bias = torch.randn(n, device=self.device, dtype=dtype)
+            residual = torch.randn(m, n, device=self.device, dtype=dtype)
+            w_lin = torch.randn(n, k, device=self.device, dtype=dtype)
+            w_gate = torch.randn(k, n, device=self.device, dtype=dtype)
+            w_up = torch.randn(k, n, device=self.device, dtype=dtype)
+
+            cases = [
+                ("mm_relu", lambda a, b: torch.mm(a, b).relu(), (x, w), 1),
+                (
+                    "mm_gelu_exact",
+                    lambda a, b: F.gelu(torch.mm(a, b), approximate="none"),
+                    (x_t, w_t),
+                    1,
+                ),
+                (
+                    "mm_gelu_tanh",
+                    lambda a, b: F.gelu(torch.mm(a, b), approximate="tanh"),
+                    (x, w),
+                    1,
+                ),
+                ("mm_silu", lambda a, b: F.silu(torch.mm(a, b)), (x, w), 1),
+                (
+                    "addmm_gelu",
+                    lambda bi, a, b: F.gelu(
+                        torch.addmm(bi, a, b), approximate="tanh"
+                    ),
+                    (bias, x, w),
+                    1,
+                ),
+                (
+                    "addmm_silu",
+                    lambda bi, a, b: F.silu(torch.addmm(bi, a, b)),
+                    (bias, x_t, w_t),
+                    1,
+                ),
+                (
+                    "addmm_alpha_beta",
+                    lambda bi, a, b: torch.addmm(bi, a, b, alpha=0.5, beta=1.5).relu(),
+                    (bias, x, w),
+                    1,
+                ),
+                (
+                    "linear_residual_silu",
+                    lambda a, wt, bi, res: F.silu(F.linear(a, wt, bi) + res),
+                    (x, w_lin, bias, residual),
+                    1,
+                ),
+                (
+                    "gated_ffn",
+                    lambda a, wg, wu: F.silu(a @ wg) * (a @ wu),
+                    (x, w_gate, w_up),
+                    2,
+                ),
+            ]
+            for _, fn, args, expected_kernels in cases:
+                for backend_mode in ("METAL", None):
+                    run_case(
+                        fn,
+                        args,
+                        backend_mode=backend_mode,
+                        expected_metal_kernels=expected_kernels,
+                        tol=tol,
+                    )
+
+        # 2. Multi-user intermediate (both raw GEMM output and epilogue output returned)
+        x32 = torch.randn(m, k, device=self.device, dtype=torch.float32)
+        w32 = torch.randn(k, n, device=self.device, dtype=torch.float32)
+
+        def multi_user_fn(a, b):
+            y = torch.mm(a, b)
+            z = F.silu(y)
+            return y, z
+
+        for backend_mode in ("METAL", None):
+            code = run_case(
+                multi_user_fn,
+                (x32, w32),
+                backend_mode=backend_mode,
+                expected_metal_kernels=1,
+            )
+            if backend_mode == "METAL":
+                self.assertEqual(code.count("empty_strided("), 2)
+
+        # 3. Safety fallbacks: reduction NOT fused, K == 0, and cpp_wrapper=True
+        code_red = run_case(
+            lambda a, b: (a @ b).sum(dim=-1),
+            (x32, w32),
+            backend_mode="METAL",
+            expected_metal_kernels=2,
+        )
+        self.assertEqual(code_red.count("async_compile.metal("), 2)
+
+        a_k0 = torch.empty(8, 0, device=self.device, dtype=torch.float32)
+        b_k0 = torch.empty(0, 8, device=self.device, dtype=torch.float32)
+        code_k0 = run_case(
+            lambda a, b: torch.mm(a, b).relu(),
+            (a_k0, b_k0),
+            backend_mode=None,
+        )
+        self.assertIn("extern_kernels.mm", code_k0)
+
+        # cpp_wrapper=True disables MetalMMTemplate and falls back to ATen mm
+        torch._dynamo.reset()
+        with inductor_config.patch(force_disable_caches=True, cpp_wrapper=True):
+            compiled_cpp = torch.compile(torch.mm, mode="max-autotune")
+            act_cpp = compiled_cpp(x32, w32)
+        self.assertEqual(act_cpp, torch.mm(x32, w32), rtol=1e-4, atol=1e-4)
+
+        class _MMReluMod(torch.nn.Module):
+            def forward(self, a, b):
+                return torch.mm(a, b).relu()
+
+        ep = torch.export.export(_MMReluMod().to(self.device), (x32, w32))
+        with inductor_config.patch(force_disable_caches=True, max_autotune=True):
+            pkg_path = torch._inductor.aoti_compile_and_package(ep)
+        aoti_mod = torch._inductor.aoti_load_package(pkg_path)
+        self.assertEqual(
+            aoti_mod(x32, w32), torch.mm(x32, w32).relu(), rtol=1e-4, atol=1e-4
+        )
+        # Also verify MetalMMTemplate works when benchmark_template_fusion=True
+        torch._dynamo.reset()
+        with inductor_config.patch(
+            force_disable_caches=True,
+            max_autotune_gemm_backends="METAL",
+            benchmark_template_fusion=True,
+        ):
+            act_btf, (code_btf,) = run_and_get_code(
+                torch.compile(lambda a, b: torch.mm(a, b).relu(), mode="max-autotune"),
+                x32,
+                w32,
+            )
+        self.assertEqual(act_btf, torch.mm(x32, w32).relu(), rtol=1e-4, atol=1e-4)
+        self.assertEqual(code_btf.count("async_compile.metal("), 1)
+
 
 
 @unittest.skipUnless(torch.backends.mps.is_available(), "MPS not available")
