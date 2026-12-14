@@ -1,5 +1,6 @@
 # Owner(s): ["module: mps"]
 import contextlib
+import copy
 import importlib
 import math
 import os
@@ -1536,9 +1537,12 @@ class MPSBasicTests(TestCase):
                 self.assertEqual(
                     code.count("async_compile.metal("), expected_metal_kernels
                 )
-                self.assertIn("#if C10_METAL_HAS_MPP", code)
-                self.assertIn("mpp::tensor_ops::matmul2d", code)
-                self.assertIn("#else", code)
+                if torch.backends.mps.is_mpp_available():
+                    self.assertIn("#if C10_METAL_HAS_MPP", code)
+                    self.assertIn("mpp::tensor_ops::matmul2d", code)
+                    self.assertIn("#else", code)
+                else:
+                    self.assertNotIn("mpp::tensor_ops::matmul2d", code)
                 self.assertIn("simdgroup_matrix<float, 8, 8>", code)
                 frag_t = {
                     torch.float32: "float",
@@ -1742,10 +1746,11 @@ class MPSBasicTests(TestCase):
                     torch.compile(fn_ffn, mode="max-autotune"), *args_ffn
                 )
             self.assertEqual(act_ffn, fn_ffn(*args_ffn), **tol_for(torch.float16))
-            self.assertEqual(code_ffn.count("async_compile.metal("), 1)
-            self.assertNotIn("extern_kernels.mm", code_ffn)
-            self.assertNotIn("extern_kernels.addmm", code_ffn)
-            self.assertIn("mpp::tensor_ops::matmul2d", code_ffn)
+            if torch.backends.mps.is_mpp_available():
+                self.assertEqual(code_ffn.count("async_compile.metal("), 1)
+                self.assertNotIn("extern_kernels.mm", code_ffn)
+                self.assertNotIn("extern_kernels.addmm", code_ffn)
+                self.assertIn("mpp::tensor_ops::matmul2d", code_ffn)
 
         # 6. benchmark_template_fusion=True under default max_autotune_gemm_backends
         torch._dynamo.reset()
@@ -1761,8 +1766,9 @@ class MPSBasicTests(TestCase):
         self.assertEqual(
             act_btf_def, torch.mm(ffn_x, ffn_w).relu(), **tol_for(torch.float16)
         )
-        self.assertEqual(code_btf_def.count("async_compile.metal("), 1)
-        self.assertNotIn("extern_kernels.mm", code_btf_def)
+        if torch.backends.mps.is_mpp_available():
+            self.assertEqual(code_btf_def.count("async_compile.metal("), 1)
+            self.assertNotIn("extern_kernels.mm", code_btf_def)
 
         # 7. Dynamic-shape max-autotune compiles once with runtime mpp_fits check
         torch._dynamo.reset()
@@ -1787,8 +1793,172 @@ class MPSBasicTests(TestCase):
         self.assertEqual(
             act_dyn2, F.silu(torch.mm(a_dyn2, b_dyn2)), rtol=1e-4, atol=1e-4
         )
-        self.assertIn("const bool mpp_fits", code_dyn1)
+        if torch.backends.mps.is_mpp_available():
+            self.assertIn("const bool mpp_fits", code_dyn1)
+        for z_a, z_b in [((0, 65), (65, 65)), ((33, 65), (65, 0)), ((33, 0), (0, 65))]:
+            da = torch.randn(*z_a, device=self.device, dtype=torch.float32)
+            db = torch.randn(*z_b, device=self.device, dtype=torch.float32)
+            self.assertEqual(
+                dyn_compiled(da, db), F.silu(torch.mm(da, db)), rtol=1e-4, atol=1e-4
+            )
 
+        # 8. Host is_mpp_available()=False omits MPP headers and runs via simdgroup_matrix
+        torch._dynamo.reset()
+        with (
+            patch("torch.backends.mps.is_mpp_available", return_value=False),
+            inductor_config.patch(
+                force_disable_caches=True,
+                max_autotune_gemm_backends="METAL",
+            ),
+        ):
+            act_no_mpp, (code_no_mpp,) = run_and_get_code(
+                torch.compile(lambda a, b: F.silu(torch.mm(a, b)), mode="max-autotune"),
+                a_dyn1,
+                b_dyn1,
+            )
+        self.assertEqual(
+            act_no_mpp, F.silu(torch.mm(a_dyn1, b_dyn1)), rtol=1e-4, atol=1e-4
+        )
+        self.assertNotIn("MetalPerformancePrimitives", code_no_mpp)
+        self.assertNotIn("mpp::tensor_ops::matmul2d", code_no_mpp)
+        self.assertIn("simdgroup_matrix<float, 8, 8>", code_no_mpp)
+
+        # 9. 3D/4D Transformer F.linear epilogue fusion & transposed-read rejection
+        x3d = torch.randn(2, 33, 67, device=self.device, dtype=torch.float16)
+        w3d = torch.randn(131, 67, device=self.device, dtype=torch.float16)
+        b3d = torch.randn(131, device=self.device, dtype=torch.float16)
+        res3d = torch.randn(2, 33, 131, device=self.device, dtype=torch.float16)
+        bcast_res3d = torch.randn(1, 33, 131, device=self.device, dtype=torch.float16)
+        w4d = torch.randn(128, 67, device=self.device, dtype=torch.float16)
+        bias4d = torch.randn(1, 1, 4, 32, device=self.device, dtype=torch.float16)
+
+        for fn_nd, args_nd, exp_kernels in [
+            (
+                lambda x, w, b, r: F.gelu(F.linear(x, w, b) + r),
+                (x3d, w3d, b3d, res3d),
+                1,
+            ),
+            (
+                lambda x, w, r: F.silu(F.linear(x, w) + r),
+                (x3d, w3d, bcast_res3d),
+                1,
+            ),
+            (
+                lambda x, w, b4: F.silu(F.linear(x, w).view(2, 33, 4, 32) + b4),
+                (x3d, w4d, bias4d),
+                1,
+            ),
+            (
+                lambda x, w: (F.linear(x, w).transpose(1, 2) + 1.0).contiguous(),
+                (x3d, w3d),
+                2,
+            ),
+        ]:
+            run_case(
+                fn_nd,
+                args_nd,
+                backend_mode="METAL",
+                expected_metal_kernels=exp_kernels,
+                tol=tol_for(torch.float16),
+                dtype=torch.float16,
+            )
+
+        # 10. Low-precision accumulator truncation before integer cast epilogue
+        a_trunc = torch.randn(33, 65, device=self.device, dtype=torch.float16)
+        b_trunc = torch.randn(65, 97, device=self.device, dtype=torch.float16)
+        torch._dynamo.reset()
+        with inductor_config.patch(
+            force_disable_caches=True,
+            max_autotune_gemm_backends="METAL",
+        ):
+            act_int, (code_int,) = run_and_get_code(
+                torch.compile(
+                    lambda a, b: ((a @ b) * 4.0).to(torch.int64),
+                    mode="max-autotune",
+                ),
+                a_trunc,
+                b_trunc,
+            )
+        self.assertEqual(
+            act_int,
+            ((a_trunc @ b_trunc) * 4.0).to(torch.int64),
+            rtol=0,
+            atol=0,
+        )
+        self.assertEqual(code_int.count("async_compile.metal("), 1)
+
+        # 11. Aliased inputs, in-graph nonzero offset slices, and autotune_in_subproc=True
+        x_sq = torch.randn(67, 67, device=self.device, dtype=torch.float32)
+        for fn_alias in [
+            lambda x: F.silu(x @ x),
+            lambda x: torch.addmm(x, x, x, alpha=0.5, beta=0.25).relu(),
+        ]:
+            run_case(
+                fn_alias,
+                (x_sq,),
+                backend_mode="METAL",
+                expected_metal_kernels=1,
+            )
+
+        xb = torch.randn(80, 100, device=self.device, dtype=torch.float16)
+        wb = torch.randn(100, 140, device=self.device, dtype=torch.float16)
+        rb = torch.randn(80, 140, device=self.device, dtype=torch.float16)
+        run_case(
+            lambda a, b, r: F.silu((a[5:38, 7:72] @ b[7:72, 11:108]) + r[5:38, 11:108]),
+            (xb, wb, rb),
+            backend_mode="METAL",
+            expected_metal_kernels=1,
+            tol=tol_for(torch.float16),
+            dtype=torch.float16,
+        )
+
+        torch._dynamo.reset()
+        with inductor_config.patch(
+            force_disable_caches=True,
+            autotune_in_subproc=True,
+        ):
+            act_subproc = torch.compile(
+                lambda a, b: F.silu(a @ b), mode="max-autotune"
+            )(a_trunc, b_trunc)
+        self.assertEqual(
+            act_subproc, F.silu(a_trunc @ b_trunc), **tol_for(torch.float16)
+        )
+
+        # 12. AOTAutograd forward + backward training with fused Metal GEMM epilogues
+        class _SwiGLUMLP(torch.nn.Module):
+            def __init__(self, d, h):
+                super().__init__()
+                self.w_gate = torch.nn.Parameter(torch.randn(d, h) * 0.05)
+                self.w_up = torch.nn.Parameter(torch.randn(d, h) * 0.05)
+                self.w_down = torch.nn.Parameter(torch.randn(h, d) * 0.05)
+                self.b_down = torch.nn.Parameter(torch.randn(d) * 0.05)
+
+            def forward(self, x):
+                hidden = F.silu(x @ self.w_gate) * (x @ self.w_up)
+                return (hidden @ self.w_down) + self.b_down + x
+
+        torch._dynamo.reset()
+        ref_mlp = _SwiGLUMLP(67, 131).to(device=self.device, dtype=torch.float32)
+        test_mlp = copy.deepcopy(ref_mlp)
+        x_ref = torch.randn(
+            2, 17, 67, device=self.device, dtype=torch.float32, requires_grad=True
+        )
+        x_test = x_ref.detach().clone().requires_grad_(True)
+        grad_out = torch.randn_like(x_ref)
+        y_ref = ref_mlp(x_ref)
+        y_ref.backward(grad_out)
+        with inductor_config.patch(
+            force_disable_caches=True,
+            max_autotune_gemm_backends="METAL",
+        ):
+            y_test = torch.compile(test_mlp, mode="max-autotune")(x_test)
+            y_test.backward(grad_out)
+        self.assertEqual(y_test, y_ref, rtol=1e-3, atol=1e-3)
+        self.assertEqual(x_test.grad, x_ref.grad, rtol=1e-3, atol=1e-3)
+        for (_, p_test), (_, p_ref) in zip(
+            test_mlp.named_parameters(), ref_mlp.named_parameters()
+        ):
+            self.assertEqual(p_test.grad, p_ref.grad, rtol=1e-3, atol=1e-3)
 
 
 @unittest.skipUnless(torch.backends.mps.is_available(), "MPS not available")

@@ -1187,7 +1187,7 @@ def tuned_addmm(inp, mat1, mat2, out_dtype=None, *, alpha=1, beta=1, layout=None
             has_bias=True,
         )
 
-    if use_metal_mm_template(layout, mat1, mat2, is_nonzero):
+    if out_dtype is None and use_metal_mm_template(layout, mat1, mat2, is_nonzero):
         MetalMMTemplate.add_choices(
             choices,
             layout,

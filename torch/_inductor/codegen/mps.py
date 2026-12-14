@@ -1668,12 +1668,21 @@ class MetalScheduling(SIMDScheduling):
                     dev = buf.get_device()
                     dev_str = str(dev) if dev is not None else "mps"
                     dtype = buf.get_dtype()
+                    offset = max(
+                        0,
+                        int(
+                            V.graph.sizevars.optimization_hint_with_override(
+                                buf.get_layout().offset, hint_override=hint_override
+                            )
+                        ),
+                    )
                 elif outer in V.graph.constants:
                     const_tensor = V.graph.constants[outer]
                     size = tuple(int(s) for s in const_tensor.size())
                     stride = tuple(int(s) for s in const_tensor.stride())
                     dev_str = str(const_tensor.device)
                     dtype = const_tensor.dtype
+                    offset = max(0, int(const_tensor.storage_offset()))
                 else:
                     raise CantSplit(
                         "Metal benchmark", f"missing buffer/constant {outer}"
@@ -1682,8 +1691,9 @@ class MetalScheduling(SIMDScheduling):
                 if dtype == torch.float64 and dev_str != "cpu":
                     code.writeline("args.append(1.0)")
                 else:
+                    extra_size_arg = f", extra_size={offset}" if offset > 0 else ""
                     code.writeline(
-                        f"args.append(rand_strided({size}, {stride}, device={dev_str!r}, dtype={dtype}))"
+                        f"args.append(rand_strided({size}, {stride}, device={dev_str!r}, dtype={dtype}{extra_size_arg}))"
                     )
             for expr in sizevar_exprs:
                 hint_val = int(

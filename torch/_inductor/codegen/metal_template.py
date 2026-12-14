@@ -14,6 +14,7 @@ import torch
 from torch._utils_internal import get_file_path
 from torch.utils._cpp_embed_headers import _embed_headers
 from torch.utils._ordered_set import OrderedSet
+from torch.utils._sympy.functions import FloorDiv, ModularIndexing
 from torch.utils._sympy.symbol import symbol_is_type, SymT
 
 from .. import ir
@@ -119,6 +120,34 @@ def _simplify_at_coord(
     return V.graph.sizevars.simplify_with_ranges(sub, coord_var_ranges)
 
 
+def _decompose_linear_index(
+    linear_idx: sympy.Expr, dims: Sequence[sympy.Expr]
+) -> list[sympy.Expr]:
+    sizevars = V.graph.sizevars
+    if len(dims) == 0:
+        return []
+    if len(dims) == 1:
+        return (
+            [sympy.S.Zero]
+            if sizevars.statically_known_equals(dims[0], 1)
+            else [linear_idx]
+        )
+    strides: list[sympy.Expr] = [sympy.S.One] * len(dims)
+    for i in range(len(dims) - 2, -1, -1):
+        strides[i] = sympy_product(dims[i + 1 :])
+    coords: list[sympy.Expr] = []
+    for i, dim in enumerate(dims):
+        if sizevars.statically_known_equals(dim, 1):
+            coords.append(sympy.S.Zero)
+        elif i == 0:
+            coords.append(FloorDiv(linear_idx, strides[0]))
+        elif i == len(dims) - 1:
+            coords.append(ModularIndexing(linear_idx, sympy.S.One, dim))
+        else:
+            coords.append(ModularIndexing(linear_idx, strides[i], dim))
+    return coords
+
+
 def _epilogue_index_vars_for_node(
     node: Any,
     m_dim: sympy.Expr,
@@ -129,7 +158,7 @@ def _epilogue_index_vars_for_node(
     body = getattr(node, "_body", None)
     if body is None or body.reduce_vars or len(node._sizes[1]) != 0:
         return None
-    iter_ranges = list(body.var_ranges.values())
+    iter_ranges = [sympy.sympify(r) for r in body.var_ranges.values()]
     if len(iter_ranges) != len(body.iter_vars):
         return None
     sizevars = V.graph.sizevars
@@ -139,17 +168,24 @@ def _epilogue_index_vars_for_node(
         ) and sizevars.statically_known_equals(n_dim, 1):
             return ([], [])
         return None
-    if len(iter_ranges) == 1:
-        if sizevars.statically_known_equals(iter_ranges[0], m_dim * n_dim):
-            return ([idx_m * n_dim + idx_n], [])
+    if any(sizevars.statically_known_leq(r, 0) for r in iter_ranges):
         return None
-    if len(iter_ranges) == 2:
+    if not sizevars.statically_known_equals(
+        sympy_product(iter_ranges), m_dim * n_dim
+    ):
+        return None
+    for split in range(len(iter_ranges) + 1):
+        prefix_prod = sympy_product(iter_ranges[:split])
+        suffix_prod = sympy_product(iter_ranges[split:])
         if sizevars.statically_known_equals(
-            iter_ranges[0], m_dim
-        ) and sizevars.statically_known_equals(iter_ranges[1], n_dim):
-            return ([idx_m, idx_n], [])
-        return None
-    return None
+            prefix_prod, m_dim
+        ) and sizevars.statically_known_equals(suffix_prod, n_dim):
+            coords = [
+                *_decompose_linear_index(idx_m, iter_ranges[:split]),
+                *_decompose_linear_index(idx_n, iter_ranges[split:]),
+            ]
+            return (coords, [])
+    return (_decompose_linear_index(idx_m * n_dim + idx_n, iter_ranges), [])
 
 
 def _collect_expr_sizevar_symbols(
@@ -768,6 +804,10 @@ class MetalTemplateKernel(MetalKernel):
                 f"{out_ptr}[{out_index_str}] = static_cast<{out_metal_t}>(acc_val);"
             )
         if epilogue_src:
+            if out_metal_t != "float":
+                code.writeline(
+                    f"acc_val = static_cast<float>(static_cast<{out_metal_t}>(acc_val));"
+                )
             code.splice(epilogue_src)
         return code
 
@@ -1102,7 +1142,11 @@ class MetalTemplateKernel(MetalKernel):
 
         a_dtype = a_node.get_dtype()
         b_dtype = b_node.get_dtype()
-        can_emit_mpp = a_dtype == b_dtype and a_dtype in _SUPPORTED_DTYPES
+        can_emit_mpp = (
+            a_dtype == b_dtype
+            and a_dtype in _SUPPORTED_DTYPES
+            and torch.backends.mps.is_mpp_available()
+        )
         ta = False
         tb = False
         a_base_str = ""
@@ -1279,8 +1323,8 @@ class MetalTemplateKernel(MetalKernel):
             code.writeline(f"const long M = {m_str};")
             code.writeline(f"const long N = {n_str};")
             code.writeline(f"const long K = {k_str};")
-            code.writeline(f"const uint block_m = tgid.y * {bm}u;")
-            code.writeline(f"const uint block_n = tgid.x * {bn}u;")
+            code.writeline(f"const ulong block_m = static_cast<ulong>(tgid.y) * {bm}ul;")
+            code.writeline(f"const ulong block_n = static_cast<ulong>(tgid.x) * {bn}ul;")
             point_epilogue_code = self._emit_point_epilogue_and_store(
                 out_ptr=out_ptr,
                 out_index_str=out_index_str,
@@ -1517,6 +1561,12 @@ class MetalMMTemplate(KernelTemplate):
         if layout.device.type != "mps":
             return
         if len(layout.size) != 2:
+            return
+        if isinstance(alpha, sympy.Number):
+            alpha = int(alpha) if isinstance(alpha, sympy.Integer) else float(alpha)
+        if isinstance(beta, sympy.Number):
+            beta = int(beta) if isinstance(beta, sympy.Integer) else float(beta)
+        if not isinstance(alpha, (int, float)) or not isinstance(beta, (int, float)):
             return
         if has_bias:
             if len(input_nodes) != 3:

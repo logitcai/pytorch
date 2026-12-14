@@ -4824,7 +4824,7 @@ class AlgorithmSelectorCache(PersistentCache):
         )
 
         has_cutlass = any(isinstance(c, CUTLASSTemplateCaller) for c in choices)
-        if config.autotune_in_subproc or has_cutlass:
+        if (config.autotune_in_subproc or has_cutlass) and layout.device.type != "mps":
             # Initialize the worker pool (subprocess or thread) so it will warmup early.
             torch._inductor.autotune_process.get_tuning_pool()
 
@@ -6264,8 +6264,8 @@ class AlgorithmSelectorCache(PersistentCache):
 
         has_cutlass = any(isinstance(c, CUTLASSTemplateCaller) for c in choices)
 
-        # Collective ops must use current process
-        if is_collective:
+        # Collective ops and MPS kernels must use the current process
+        if is_collective or layout.device.type == "mps":
             return functools.partial(
                 cls.benchmark_in_current_process,
                 input_nodes=input_nodes,
