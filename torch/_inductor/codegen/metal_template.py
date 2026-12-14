@@ -727,13 +727,15 @@ class MetalTemplateKernel(MetalKernel):
                         self.stores.clear()
                 epilogue_code.writeline("}")
                 return epilogue_code.getvalue()
+            except Exception:
+                self._epilogue_buffer_dtypes = prev_epilogue_buffer_dtypes
+                raise
             finally:
                 self.cse = prev_cse
                 self._in_epilogue_codegen = prev_in_epilogue
                 self._epilogue_local_vars = prev_local_vars
                 self._epilogue_coord_var_ranges = prev_coord_ranges
                 self._epilogue_expected_coord_index = prev_expected_coord
-                self._epilogue_buffer_dtypes = prev_epilogue_buffer_dtypes
 
     def _emit_point_epilogue_and_store(
         self,
@@ -1035,6 +1037,7 @@ class MetalTemplateKernel(MetalKernel):
         epilogue_nodes: Sequence[Any] | None = None,
         flag_template_buffer_has_other_users: bool | None = None,
     ) -> str:
+        self._epilogue_buffer_dtypes = {}
         if self.has_bias:
             if len(self.input_nodes) != 3:
                 raise ValueError(

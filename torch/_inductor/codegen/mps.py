@@ -32,6 +32,7 @@ from .common import (
     IndentedBuffer,
     OpOverrides,
     PythonPrinter,
+    RemovedArg,
 )
 from .cpp_wrapper_gpu import cpp_string_literal
 from .simd import CantSplit, IterationRangesEntry, SIMDKernel, SIMDScheduling
@@ -1604,12 +1605,12 @@ class MetalScheduling(SIMDScheduling):
         hint_override: int | None = None,
     ) -> str:
         tensor_names = [
-            arg
-            for arg in (
-                *kernel.args.output_buffers.keys(),
-                *kernel.args.input_buffers.keys(),
+            outer
+            for outer, inner in itertools.chain(
+                kernel.args.output_buffers.items(),
+                kernel.args.input_buffers.items(),
             )
-            if arg not in kernel.removed_buffers
+            if not (outer in kernel.removed_buffers or isinstance(inner, RemovedArg))
         ]
         sizevar_exprs: list[sympy.Expr] = list(kernel.args.sizevars.keys())
         if not is_template:
@@ -1619,6 +1620,14 @@ class MetalScheduling(SIMDScheduling):
                 if not tree.is_reduction or kernel.inside_reduction:
                     sizevar_exprs.append(tree.numel)
 
+        metal_src_start = "compile_mps_shader('''"
+        if metal_src_start in src_code:
+            start = src_code.index(metal_src_start) + len(metal_src_start)
+            end = src_code.rindex("''')")
+            metal_src = src_code[start:end]
+        else:
+            metal_src = src_code
+
         code = IndentedBuffer()
         code.writeline("import torch")
         code.writeline("from torch._dynamo.testing import rand_strided")
@@ -1626,7 +1635,11 @@ class MetalScheduling(SIMDScheduling):
             "from torch._inductor.runtime.runtime_utils import compile_mps_shader"
         )
         code.writeline("")
-        code.writeline(f"mps_lib = {src_code.strip()}")
+        code.writeline("_MPS_SHADER_SRC = '''")
+        for line in metal_src.splitlines():
+            code.writeline(line.replace("\\", "\\\\").replace("'", "\\'"))
+        code.writeline("'''")
+        code.writeline("_mps_lib = None")
         if "error" in kernel.headers:
             code.writeline("asserts_need_real_inputs = True")
         code.writeline("")
@@ -1683,6 +1696,11 @@ class MetalScheduling(SIMDScheduling):
         code.writeline("")
         code.writeline("def call(args):")
         with code.indent():
+            code.writeline("global _mps_lib")
+            code.writeline("if _mps_lib is None:")
+            with code.indent():
+                code.writeline("_mps_lib = compile_mps_shader(_MPS_SHADER_SRC)")
+            kernel_name = getattr(kernel, "kernel_name", "generated_kernel")
             if is_template:
                 m_size, n_size = kernel.output_node.get_size()  # type: ignore[attr-defined]
                 m_hint = int(
@@ -1703,7 +1721,7 @@ class MetalScheduling(SIMDScheduling):
                 ]
                 group_size = [threads_per_group, 1, 1]
                 code.writeline(
-                    f"mps_lib.generated_kernel(*args, threads={threads}, group_size={group_size})"
+                    f"getattr(_mps_lib, {kernel_name!r})(*args, threads={threads}, group_size={group_size})"
                 )
             else:
                 num_tensors = len(tensor_names)
@@ -1758,7 +1776,9 @@ class MetalScheduling(SIMDScheduling):
                     call_parts.append(f"threads={threads}")
                 if group_size is not None:
                     call_parts.append(f"group_size={group_size}")
-                code.writeline(f"mps_lib.generated_kernel({', '.join(call_parts)})")
+                code.writeline(
+                    f"getattr(_mps_lib, {kernel_name!r})({', '.join(call_parts)})"
+                )
         return code.getvalue()
 
     def generate_kernel_code_from_nodes(

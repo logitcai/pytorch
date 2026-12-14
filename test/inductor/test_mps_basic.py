@@ -735,6 +735,96 @@ class MPSBasicTests(TestCase):
         self.assertIsInstance(t_cg, float)
         self.assertTrue(math.isfinite(t_cg) and t_cg > 0.0)
 
+        res_all = benchmarker.benchmark_gpu(
+            fn, device_type="mps", warmup=5, rep=10, return_mode="all"
+        )
+        self.assertIsInstance(res_all, list)
+        self.assertGreaterEqual(len(res_all), 5)
+        for t in res_all:
+            self.assertIsInstance(t, float)
+            self.assertTrue(math.isfinite(t) and t > 0.0)
+
+        with patch.dict(sys.modules, {"triton": None, "triton.testing": None}):
+            res_triton_all = triton_benchmarker.benchmark_gpu(
+                fn, device_type="mps", warmup=5, rep=10, return_mode="all"
+            )
+            self.assertIsInstance(res_triton_all, list)
+            self.assertGreaterEqual(len(res_triton_all), 5)
+
+        grad_x = torch.randn(32, 32, device="mps", requires_grad=True)
+        grad_x.grad = torch.ones_like(grad_x)
+        grad_seen_non_none = False
+        grad_calls = 0
+
+        def grad_fn():
+            nonlocal grad_seen_non_none, grad_calls
+            grad_calls += 1
+            if grad_x.grad is not None:
+                grad_seen_non_none = True
+            grad_x.grad = torch.ones_like(grad_x)
+            return torch.mm(a, b, out=out)
+
+        benchmarker.benchmark(
+            grad_fn, device="mps", warmup=2, rep=5, grad_to_none=[grad_x]
+        )
+        self.assertGreaterEqual(grad_calls, 5)
+        self.assertFalse(grad_seen_non_none)
+        self.assertEqual(grad_x.grad.max().item(), 1.0)
+
+        from torch._dynamo.utils import counters
+        from torch._inductor.runtime.benchmarking import may_distort_benchmarking_result
+
+        with inductor_config.patch(
+            {"test_configs.distort_benchmarking_result": "inverse"}
+        ):
+            with (
+                patch.object(
+                    type(benchmarker),
+                    "benchmark_mps",
+                    may_distort_benchmarking_result(type(benchmarker).benchmark_mps),
+                ),
+                patch.object(
+                    type(benchmarker),
+                    "benchmark_gpu",
+                    may_distort_benchmarking_result(type(benchmarker).benchmark_gpu),
+                ),
+                patch.object(benchmarker, "_benchmark_mps_impl", return_value=2.0),
+            ):
+                counters.clear()
+                res_distorted = benchmarker.benchmark_gpu(fn, device_type="mps")
+                self.assertAlmostEqual(res_distorted, 0.5)
+                self.assertEqual(
+                    counters["inductor"][
+                        f"benchmarking.{type(benchmarker).__name__}.benchmark_mps"
+                    ],
+                    0,
+                )
+
+            with (
+                patch.object(
+                    TritonBenchmarker,
+                    "benchmark_mps",
+                    may_distort_benchmarking_result(TritonBenchmarker.benchmark_mps),
+                ),
+                patch.object(
+                    TritonBenchmarker,
+                    "benchmark_gpu",
+                    may_distort_benchmarking_result(TritonBenchmarker.benchmark_gpu),
+                ),
+                patch.object(
+                    triton_benchmarker, "_benchmark_mps_impl", return_value=2.0
+                ),
+            ):
+                counters.clear()
+                res_triton_distorted = triton_benchmarker.benchmark_gpu(
+                    fn, device_type="mps"
+                )
+                self.assertAlmostEqual(res_triton_distorted, 0.5)
+                self.assertEqual(
+                    counters["inductor"]["benchmarking.TritonBenchmarker.benchmark_mps"],
+                    0,
+                )
+
     def test_metal_mm_template_standalone(self):
         from torch._inductor.codegen.metal_template import (
             MetalMMTemplate,
@@ -754,7 +844,7 @@ class MPSBasicTests(TestCase):
                 tensor.dtype,
                 list(tensor.shape),
                 list(tensor.stride()),
-                tensor.storage_offset(),
+                offset=0,
             )
             return ir.Buffer(name=name, layout=layout)
 
@@ -844,6 +934,35 @@ class MPSBasicTests(TestCase):
                 t = choices[-1].benchmark(bias, a, b, out=bench_out)
                 self.assertIsInstance(t, float)
                 self.assertTrue(math.isfinite(t) and t > 0.0)
+
+            # addmm with beta=0.0 must not read bias (even if bias contains NaN)
+            nan_bias = torch.full((67,), float("nan"), device="mps", dtype=torch.float32)
+            a_b0 = torch.randn(17, 131, device="mps", dtype=torch.float32)
+            b_b0 = torch.randn(131, 67, device="mps", dtype=torch.float32)
+            b0_layout = ir.FixedLayout(
+                torch.device("mps"), torch.float32, [17, 67], [67, 1]
+            )
+            b0_choices = []
+            MetalMMTemplate.add_choices(
+                b0_choices,
+                b0_layout,
+                [
+                    make_buf("nan_bias", nan_bias),
+                    make_buf("a_b0", a_b0),
+                    make_buf("b_b0", b_b0),
+                ],
+                alpha=0.5,
+                beta=0.0,
+                has_bias=True,
+            )
+            self.assertEqual(len(b0_choices), 3)
+            expected_b0 = 0.5 * torch.mm(a_b0, b_b0)
+            for choice in b0_choices:
+                out_b0 = torch.empty(17, 67, device="mps", dtype=torch.float32)
+                choice.to_callable()(nan_bias, a_b0, b_b0, out=out_b0)
+                torch.mps.synchronize()
+                self.assertFalse(torch.isnan(out_b0).any().item())
+                self.assertEqual(out_b0, expected_b0, rtol=1e-4, atol=1e-4)
 
             # 3. K == 0 skipped and invalid config returns inf
             a_empty = make_buf(
@@ -1349,6 +1468,30 @@ class MPSBasicTests(TestCase):
         self.assertEqual(code_1x1.count("async_compile.metal("), 1)
         self.assertEqual(code_1x1.count("empty_strided("), 1)
 
+        # Non-coalesced 2D epilogue (len(var_ranges) == 2) via strided residual
+        res_2d = torch.randn(17, 65 * 2, device="mps", dtype=torch.float32)[:, :65]
+
+        def fn_2d(x, y, r):
+            return torch.mm(x, y).relu() + r
+
+        with make_sched(fn_2d, a32, b32, res_2d) as (_, sched_2d, _):
+            self.assertEqual(len(sched_2d.nodes), 1)
+            ep_nodes_2d = [
+                n for n in sched_2d.nodes[0].get_nodes() if not n.is_template()
+            ]
+            self.assertEqual(len(ep_nodes_2d), 1)
+            self.assertEqual(len(ep_nodes_2d[0]._body.var_ranges), 2)
+
+        with self._lower_mm_to_metal_template():
+            act_2d, (code_2d,) = run_and_get_code(
+                torch.compile(fn_2d), a32, b32, res_2d
+            )
+        self.assertEqual(
+            act_2d, fn_2d(a32, b32, res_2d), rtol=1e-4, atol=1e-4
+        )
+        self.assertEqual(code_2d.count("async_compile.metal("), 1)
+        self.assertEqual(code_2d.count("empty_strided("), 1)
+
     def test_mps_gemm_epilogue_fusion(self):
         F = torch.nn.functional
         self.assertIn("METAL", inductor_config.max_autotune_gemm_backends)
@@ -1519,8 +1662,11 @@ class MPSBasicTests(TestCase):
         torch._dynamo.reset()
         with inductor_config.patch(force_disable_caches=True, cpp_wrapper=True):
             compiled_cpp = torch.compile(torch.mm, mode="max-autotune")
-            act_cpp = compiled_cpp(x32, w32)
+            act_cpp, code_cpp = run_and_get_cpp_code(compiled_cpp, x32, w32)
         self.assertEqual(act_cpp, torch.mm(x32, w32), rtol=1e-4, atol=1e-4)
+        self.assertTrue("aoti_torch_mps_mm_out" in code_cpp or "mm" in code_cpp)
+        self.assertNotIn("matmul2d_descriptor", code_cpp)
+        self.assertNotIn("simdgroup_matrix", code_cpp)
 
         class _MMReluMod(torch.nn.Module):
             def forward(self, a, b):
@@ -1528,7 +1674,12 @@ class MPSBasicTests(TestCase):
 
         ep = torch.export.export(_MMReluMod().to(self.device), (x32, w32))
         with inductor_config.patch(force_disable_caches=True, max_autotune=True):
-            pkg_path = torch._inductor.aoti_compile_and_package(ep)
+            pkg_path, code_aoti = run_and_get_cpp_code(
+                torch._inductor.aoti_compile_and_package, ep
+            )
+        self.assertTrue("aoti_torch_mps_mm_out" in code_aoti or "mm" in code_aoti)
+        self.assertNotIn("matmul2d_descriptor", code_aoti)
+        self.assertNotIn("simdgroup_matrix", code_aoti)
         aoti_mod = torch._inductor.aoti_load_package(pkg_path)
         self.assertEqual(
             aoti_mod(x32, w32), torch.mm(x32, w32).relu(), rtol=1e-4, atol=1e-4
@@ -1612,6 +1763,31 @@ class MPSBasicTests(TestCase):
         )
         self.assertEqual(code_btf_def.count("async_compile.metal("), 1)
         self.assertNotIn("extern_kernels.mm", code_btf_def)
+
+        # 7. Dynamic-shape max-autotune compiles once with runtime mpp_fits check
+        torch._dynamo.reset()
+        with inductor_config.patch(
+            force_disable_caches=True,
+            max_autotune_gemm_backends="METAL",
+        ):
+            dyn_compiled = torch.compile(
+                lambda a, b: F.silu(torch.mm(a, b)),
+                mode="max-autotune",
+                dynamic=True,
+            )
+            a_dyn1 = torch.randn(33, 65, device=self.device, dtype=torch.float32)
+            b_dyn1 = torch.randn(65, 65, device=self.device, dtype=torch.float32)
+            act_dyn1, (code_dyn1,) = run_and_get_code(dyn_compiled, a_dyn1, b_dyn1)
+            a_dyn2 = torch.randn(129, 65, device=self.device, dtype=torch.float32)
+            b_dyn2 = torch.randn(65, 65, device=self.device, dtype=torch.float32)
+            act_dyn2 = dyn_compiled(a_dyn2, b_dyn2)
+        self.assertEqual(
+            act_dyn1, F.silu(torch.mm(a_dyn1, b_dyn1)), rtol=1e-4, atol=1e-4
+        )
+        self.assertEqual(
+            act_dyn2, F.silu(torch.mm(a_dyn2, b_dyn2)), rtol=1e-4, atol=1e-4
+        )
+        self.assertIn("const bool mpp_fits", code_dyn1)
 
 
 

@@ -457,10 +457,7 @@ class Benchmarker:
             return [t / n_iters for t in result]  # type: ignore[return-value]
         return result / n_iters
 
-    @may_distort_benchmarking_result
-    @time_and_count
-    @gpu_benchmark_lock
-    def benchmark_mps(
+    def _benchmark_mps_impl(
         self: Self,
         _callable: Callable[[], Any],
         *,
@@ -476,8 +473,9 @@ class Benchmarker:
 
         Runs a single-call timing estimate, performs `warmup` ms of warmup
         launches, and collects `rep` ms of batched event-pair timings.
-        Returns a `list[float]` when `quantiles` is provided, otherwise a
-        `float` aggregated according to `return_mode`.
+        Returns a `list[float]` when `quantiles` is provided or
+        `return_mode == "all"`, otherwise a `float` aggregated according to
+        `return_mode`.
         """
         if not is_vetted_benchmarking:
             may_ban_benchmarking()
@@ -485,11 +483,18 @@ class Benchmarker:
         if quantiles is not None and len(quantiles) == 0:
             raise ValueError("quantiles must be non-empty")
 
+        def _clear_grads() -> None:
+            if grad_to_none is not None:
+                for x in grad_to_none:
+                    x.grad = None
+
+        _clear_grads()
         _callable()
         torch.mps.synchronize()
 
         est_start = torch.mps.Event(enable_timing=True)
         est_end = torch.mps.Event(enable_timing=True)
+        _clear_grads()
         est_start.record()
         _callable()
         est_end.record()
@@ -500,6 +505,7 @@ class Benchmarker:
         n_rep = max(5, min(200, int(math.ceil(rep / est_ms))))
 
         for _ in range(n_warmup):
+            _clear_grads()
             _callable()
         torch.mps.synchronize()
 
@@ -514,9 +520,7 @@ class Benchmarker:
             ]
             events[0].record()
             for idx in range(batch_count):
-                if grad_to_none is not None:
-                    for x in grad_to_none:
-                        x.grad = None
+                _clear_grads()
                 _callable()
                 events[idx + 1].record()
             torch.mps.synchronize()
@@ -547,6 +551,8 @@ class Benchmarker:
                     )
             return result
 
+        if return_mode == "all":
+            return list(timings)
         if return_mode == "min":
             return float(min(timings))
         if return_mode == "max":
@@ -556,7 +562,34 @@ class Benchmarker:
         if return_mode == "median":
             return float(median(timings))
         raise ValueError(
-            f"Unsupported return_mode: {return_mode}. Use 'min', 'max', 'mean', or 'median'."
+            f"Unsupported return_mode: {return_mode}. Use 'min', 'max', 'mean', 'median', or 'all'."
+        )
+
+    @may_distort_benchmarking_result
+    @time_and_count
+    @gpu_benchmark_lock
+    def benchmark_mps(
+        self: Self,
+        _callable: Callable[[], Any],
+        *,
+        warmup: int = 25,
+        rep: int = 100,
+        quantiles: tuple[float, ...] | None = None,
+        return_mode: str = "median",
+        grad_to_none: list[torch.Tensor] | None = None,
+        is_vetted_benchmarking: bool = False,
+        **kwargs: Any,
+    ) -> float | list[float]:
+        """Benchmark an MPS callable using torch.mps.Event timing."""
+        return self._benchmark_mps_impl(
+            _callable,
+            warmup=warmup,
+            rep=rep,
+            quantiles=quantiles,
+            return_mode=return_mode,
+            grad_to_none=grad_to_none,
+            is_vetted_benchmarking=is_vetted_benchmarking,
+            **kwargs,
         )
 
 
@@ -704,12 +737,13 @@ class TritonBenchmarker(Benchmarker):
 
         if _normalize_gpu_device_type(kwargs.get("device_type")) == "mps":
             kwargs.pop("device_type", None)
-            res = self.benchmark_mps(
+            has_quantiles = kwargs.get("quantiles") is not None
+            res = self._benchmark_mps_impl(
                 _callable, is_vetted_benchmarking=is_vetted_benchmarking, **kwargs
             )
-            if isinstance(res, list):
+            if has_quantiles and isinstance(res, list):
                 return res[0]
-            return res
+            return res  # type: ignore[return-value]
 
         do_bench_params = inspect.signature(self.triton_do_bench).parameters
         for kwarg in list(kwargs.keys()):
@@ -993,8 +1027,9 @@ class InductorBenchmarker(TritonBenchmarker):  # noqa: docstring_linter
                 "is_vetted_benchmarking": is_vetted_benchmarking,
                 **kwargs,
             }
-            res = self.benchmark_mps(_callable, **mps_kwargs)
-            if isinstance(res, list):
+            has_quantiles = kwargs.get("quantiles") is not None
+            res = self._benchmark_mps_impl(_callable, **mps_kwargs)
+            if has_quantiles and isinstance(res, list):
                 return res[0]
             return res
 
