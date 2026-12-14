@@ -868,6 +868,20 @@ class CpuInterface(DeviceInterface):
 
 
 class MpsInterface(DeviceInterface):
+    # pyrefly: ignore [bad-override]
+    Event = torch.mps.Event  # type: ignore[assignment]
+
+    # pyrefly: ignore [bad-override]
+    class device:
+        def __init__(self, device: torch.types.Device = None) -> None:
+            pass
+
+        def __enter__(self) -> None:
+            pass
+
+        def __exit__(self, *args: Any) -> Literal[False]:
+            return False
+
     @staticmethod
     def is_gpu() -> bool:
         return True

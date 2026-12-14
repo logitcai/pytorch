@@ -2,6 +2,7 @@ import contextlib
 import functools
 import inspect
 import logging
+import math
 import threading
 import time
 from collections.abc import Callable, Iterator
@@ -456,6 +457,108 @@ class Benchmarker:
             return [t / n_iters for t in result]  # type: ignore[return-value]
         return result / n_iters
 
+    @may_distort_benchmarking_result
+    @time_and_count
+    @gpu_benchmark_lock
+    def benchmark_mps(
+        self: Self,
+        _callable: Callable[[], Any],
+        *,
+        warmup: int = 25,
+        rep: int = 100,
+        quantiles: tuple[float, ...] | None = None,
+        return_mode: str = "median",
+        grad_to_none: list[torch.Tensor] | None = None,
+        is_vetted_benchmarking: bool = False,
+        **kwargs: Any,
+    ) -> float | list[float]:
+        """Benchmark an MPS callable using torch.mps.Event timing.
+
+        Runs a single-call timing estimate, performs `warmup` ms of warmup
+        launches, and collects `rep` ms of batched event-pair timings.
+        Returns a `list[float]` when `quantiles` is provided, otherwise a
+        `float` aggregated according to `return_mode`.
+        """
+        if not is_vetted_benchmarking:
+            may_ban_benchmarking()
+
+        if quantiles is not None and len(quantiles) == 0:
+            raise ValueError("quantiles must be non-empty")
+
+        _callable()
+        torch.mps.synchronize()
+
+        est_start = torch.mps.Event(enable_timing=True)
+        est_end = torch.mps.Event(enable_timing=True)
+        est_start.record()
+        _callable()
+        est_end.record()
+        torch.mps.synchronize()
+        est_ms = max(est_start.elapsed_time(est_end), 1e-3)
+
+        n_warmup = max(2, min(50, int(math.ceil(warmup / est_ms))))
+        n_rep = max(5, min(200, int(math.ceil(rep / est_ms))))
+
+        for _ in range(n_warmup):
+            _callable()
+        torch.mps.synchronize()
+
+        timings: list[float] = []
+        # Chain event boundaries per batch and synchronize between batches to
+        # stay under Metal command buffer limits and keep GPUEndTime monotonic.
+        batch_size = 16
+        for batch_start in range(0, n_rep, batch_size):
+            batch_count = min(batch_size, n_rep - batch_start)
+            events = [
+                torch.mps.Event(enable_timing=True) for _ in range(batch_count + 1)
+            ]
+            events[0].record()
+            for idx in range(batch_count):
+                if grad_to_none is not None:
+                    for x in grad_to_none:
+                        x.grad = None
+                _callable()
+                events[idx + 1].record()
+            torch.mps.synchronize()
+            timings.extend(
+                events[idx].elapsed_time(events[idx + 1])
+                for idx in range(batch_count)
+            )
+
+        if quantiles is not None:
+            sorted_timings = sorted(timings)
+            n = len(sorted_timings)
+            result: list[float] = []
+            for q in quantiles:
+                if not 0.0 <= q <= 1.0:
+                    raise ValueError(f"Quantile must be in [0, 1], got {q}")
+                if n == 1:
+                    result.append(float(sorted_timings[0]))
+                else:
+                    pos = q * (n - 1)
+                    lo = int(math.floor(pos))
+                    hi = int(math.ceil(pos))
+                    frac = pos - lo
+                    result.append(
+                        float(
+                            sorted_timings[lo] * (1.0 - frac)
+                            + sorted_timings[hi] * frac
+                        )
+                    )
+            return result
+
+        if return_mode == "min":
+            return float(min(timings))
+        if return_mode == "max":
+            return float(max(timings))
+        if return_mode == "mean":
+            return float(sum(timings) / len(timings))
+        if return_mode == "median":
+            return float(median(timings))
+        raise ValueError(
+            f"Unsupported return_mode: {return_mode}. Use 'min', 'max', 'mean', or 'median'."
+        )
+
 
 # Make built-in defaults explicit via the registry
 def _default_cpu_bench(self, f, *, warmup, rep, **kw):
@@ -472,9 +575,14 @@ def _default_xpu_bench(self, f, *, warmup, rep, **kw):
     return self.benchmark_gpu(f, warmup=warmup, rep=rep, **kw)
 
 
+def _default_mps_bench(self, f, *, warmup, rep, **kw):
+    return self.benchmark_mps(f, warmup=warmup, rep=rep, **kw)
+
+
 register_benchmarker("cpu", _default_cpu_bench, override=True)
 register_benchmarker("cuda", _default_cuda_bench, override=True)
 register_benchmarker("xpu", _default_xpu_bench, override=True)
+register_benchmarker("mps", _default_mps_bench, override=True)
 
 
 def _get_callable_device_kernel_time_us(
@@ -593,6 +701,15 @@ class TritonBenchmarker(Benchmarker):
         """
         if not is_vetted_benchmarking:
             may_ban_benchmarking()
+
+        if _normalize_gpu_device_type(kwargs.get("device_type")) == "mps":
+            kwargs.pop("device_type", None)
+            res = self.benchmark_mps(
+                _callable, is_vetted_benchmarking=is_vetted_benchmarking, **kwargs
+            )
+            if isinstance(res, list):
+                return res[0]
+            return res
 
         do_bench_params = inspect.signature(self.triton_do_bench).parameters
         for kwarg in list(kwargs.keys()):
@@ -869,6 +986,18 @@ class InductorBenchmarker(TritonBenchmarker):  # noqa: docstring_linter
             may_ban_benchmarking()
 
         device_type = _normalize_gpu_device_type(device_type)
+        if device_type == "mps":
+            mps_kwargs: dict[str, Any] = {
+                "return_mode": return_mode,
+                "grad_to_none": grad_to_none,
+                "is_vetted_benchmarking": is_vetted_benchmarking,
+                **kwargs,
+            }
+            res = self.benchmark_mps(_callable, **mps_kwargs)
+            if isinstance(res, list):
+                return res[0]
+            return res
+
         device_interface = get_interface_for_device(device_type)
 
         if (

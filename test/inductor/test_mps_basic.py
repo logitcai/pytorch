@@ -1,6 +1,7 @@
 # Owner(s): ["module: mps"]
 import contextlib
 import importlib
+import math
 import os
 import subprocess
 import sys
@@ -648,6 +649,91 @@ class MPSBasicTests(TestCase):
         torch.compile(with_assert)(x)
         _, (code,) = run_and_get_code(torch.compile(lambda x: x * 2), x)
         self.assertNotIn("error_buf", code)
+
+    def test_mps_benchmarker(self):
+        from torch._inductor.autotune_process import (
+            ExternKernelGPUBenchmarkRequest,
+            TensorMeta,
+        )
+        from torch._inductor.runtime.benchmarking import benchmarker, TritonBenchmarker
+
+        a = torch.randn(256, 256, device="mps")
+        b = torch.randn(256, 256, device="mps")
+        out = torch.empty(256, 256, device="mps")
+
+        def fn():
+            return torch.mm(a, b, out=out)
+
+        t_default = benchmarker.benchmark(fn, device="mps", warmup=5, rep=10)
+        self.assertIsInstance(t_default, float)
+        self.assertTrue(math.isfinite(t_default) and t_default > 0.0)
+
+        t_mean = benchmarker.benchmark(
+            fn, device="mps", warmup=5, rep=10, return_mode="mean"
+        )
+        self.assertIsInstance(t_mean, float)
+        self.assertTrue(math.isfinite(t_mean) and t_mean > 0.0)
+
+        t_quantiles = benchmarker.benchmark(
+            fn, device="mps", warmup=5, rep=10, quantiles=(0.2, 0.5, 0.8)
+        )
+        self.assertIsInstance(t_quantiles, list)
+        self.assertEqual(len(t_quantiles), 3)
+        for q in t_quantiles:
+            self.assertIsInstance(q, float)
+            self.assertTrue(math.isfinite(q) and q > 0.0)
+        self.assertLessEqual(t_quantiles[0], t_quantiles[1])
+        self.assertLessEqual(t_quantiles[1], t_quantiles[2])
+
+        triton_benchmarker = TritonBenchmarker()
+        with patch.dict(sys.modules, {"triton": None, "triton.testing": None}):
+            t_gpu = benchmarker.benchmark_gpu(fn, device_type="mps", warmup=5, rep=10)
+            self.assertIsInstance(t_gpu, float)
+            self.assertTrue(math.isfinite(t_gpu) and t_gpu > 0.0)
+
+            t_triton_gpu = triton_benchmarker.benchmark_gpu(
+                fn, device_type="mps", warmup=5, rep=10
+            )
+            self.assertIsInstance(t_triton_gpu, float)
+            self.assertTrue(math.isfinite(t_triton_gpu) and t_triton_gpu > 0.0)
+
+            t_triton_gpu_q = triton_benchmarker.benchmark_gpu(
+                fn,
+                device_type="mps",
+                warmup=5,
+                rep=10,
+                quantiles=(0.2, 0.5, 0.8),
+            )
+            self.assertIsInstance(t_triton_gpu_q, float)
+            self.assertTrue(math.isfinite(t_triton_gpu_q) and t_triton_gpu_q > 0.0)
+
+        meta = TensorMeta(
+            device=torch.device("mps"),
+            dtype=torch.float32,
+            sizes=(256, 256),
+            strides=(256, 1),
+            offset=0,
+        )
+        request = ExternKernelGPUBenchmarkRequest(
+            kernel_name="mm",
+            input_tensor_meta=[meta, meta],
+            output_tensor_meta=meta,
+            extra_args=[],
+            callable_path="extern_kernels.mm",
+            has_out_variant=True,
+        )
+        t_req = request.benchmark()
+        self.assertIsInstance(t_req, float)
+        self.assertTrue(math.isfinite(t_req) and t_req > 0.0)
+
+        run_fn = request.make_run_fn(a, b, out=out)
+        t_do_bench = request.do_bench(run_fn, a, b, out=out)
+        self.assertIsInstance(t_do_bench, float)
+        self.assertTrue(math.isfinite(t_do_bench) and t_do_bench > 0.0)
+
+        t_cg = request.do_bench_with_cudagraphs(run_fn, a, b, out=out)
+        self.assertIsInstance(t_cg, float)
+        self.assertTrue(math.isfinite(t_cg) and t_cg > 0.0)
 
 
 @unittest.skipUnless(torch.backends.mps.is_available(), "MPS not available")

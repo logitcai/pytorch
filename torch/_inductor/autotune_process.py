@@ -1074,6 +1074,8 @@ class GPUDeviceBenchmarkMixin:
         device_interface, device_type, device_idx = self._get_benchmark_device(
             *input_tensors, out=out
         )
+        if device_type == "mps":
+            return self.do_bench(fn, *input_tensors, out=out)
         if out is None:
             raise AssertionError("out must be provided for CUDA graph benchmarking")
         request = cast(BenchmarkRequest, self)
